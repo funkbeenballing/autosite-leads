@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>AutoSite Leads</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+<script>
+  // Set the theme before first paint so there is no flash.
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem("autosite.theme"); } catch (e) {}
+    if (t !== "light" && t !== "dark") {
+      t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+</script>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><path d="m9.5 10 1.8 1.8 3.4-3.6"/></svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-name">AutoSite</div>
+        <div class="brand-sub">Lead Finder</div>
+      </div>
+    </div>
+    <nav class="nav" aria-label="Main">
+      <a href="#/search" data-route="search"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="lbl">Search</span><span class="live-dot" id="nav-live" hidden title="A search is running"></span></a>
+      <a href="#/results" data-route="results"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/></svg><span class="lbl">Results</span><span class="count" id="nav-count"></span></a>
+      <a href="#/history" data-route="history"><svg class="i" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg><span class="lbl">History</span></a>
+      <a href="#/about" data-route="about"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg><span class="lbl">About</span></a>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="shortcut-hint">Press <kbd>Ctrl</kbd> <kbd>K</kbd> to search</div>
+      <button class="theme-btn" id="theme-btn" type="button" aria-label="Switch theme">
+        <svg class="i" id="theme-icon" viewBox="0 0 24 24"></svg><span id="theme-label">Dark mode</span>
+      </button>
+    </div>
+  </aside>
+
+  <main class="main" id="main">
+    <div class="banner" id="stopped-banner" role="alert" hidden>
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg>
+      <span>AutoSite has stopped. Reopen it from the desktop shortcut.</span>
+    </div>
+    <!-- SEARCH -->
+    <section class="page" id="page-search" data-page="search" hidden>
+      <div class="hero">
+        <h1>Find businesses without a website</h1>
+        <p class="lede">Describe the leads you want in plain English. I'll work out the business type and city.</p>
+        <form class="searchbox" id="search-form" role="search" autocomplete="off">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <label class="sr-only" for="q">Describe the leads you want</label>
+          <input id="q" name="q" type="text" spellcheck="false" placeholder="e.g. Chicago restaurants without websites">
+          <kbd aria-hidden="true">Ctrl K</kbd>
+          <button class="btn btn-primary btn-lg" id="find-btn" type="submit">Find leads</button>
+        </form>
+        <div class="examples" id="examples"><span class="ex-label">Try</span></div>
+      </div>
+
+      <div class="stack">
+        <div class="card understood" id="understood" hidden>
+          <div class="card-head">
+            <h2>Here's what I understood</h2>
+            <span class="hint">Change anything before you run it</span>
+            <span class="parsing" id="parsing" hidden>Reading…</span>
+          </div>
+          <div class="fields">
+            <div class="field" id="fld-niche">
+              <label for="f-niche">Business type</label>
+              <select class="select" id="f-niche"></select>
+            </div>
+            <div class="field" id="fld-city">
+              <label for="f-city">City</label>
+              <input class="input" id="f-city" type="text" placeholder="e.g. Chicago, IL" spellcheck="false">
+            </div>
+            <div class="field">
+              <span class="label" id="lbl-website">Website</span>
+              <div class="seg" role="radiogroup" aria-labelledby="lbl-website" id="f-website">
+                <button type="button" role="radio" data-v="none">No website</button>
+                <button type="button" role="radio" data-v="has">Has a website</button>
+                <button type="button" role="radio" data-v="any">Either</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="label" id="lbl-source">Data source</span>
+              <div class="seg" role="radiogroup" aria-labelledby="lbl-source" id="f-source">
+                <button type="button" role="radio" data-v="auto">Auto</button>
+                <button type="button" role="radio" data-v="osm">OpenStreetMap</button>
+                <button type="button" role="radio" data-v="google">Google<span class="why" id="google-why"></span></button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="switch">
+                <input type="checkbox" id="f-phone">
+                <span class="track" aria-hidden="true"></span>
+                <span class="switch-label">Only businesses with a phone number</span>
+              </label>
+            </div>
+          </div>
+          <ul class="warnings" id="warnings"></ul>
+          <div class="run-row">
+            <span class="cost" id="cost-note"></span>
+            <button class="btn btn-primary" type="button" id="run-btn">Run this search</button>
+          </div>
+        </div>
+
+        <div class="card progress" id="progress" hidden>
+          <div class="progress-head">
+            <div class="spinner" aria-hidden="true"></div>
+            <div class="title" id="progress-title">Searching…</div>
+            <div class="elapsed" id="elapsed">0s</div>
+          </div>
+          <div class="bar" aria-hidden="true"></div>
+          <ol class="log" id="log" aria-live="polite" aria-label="Search progress"></ol>
+          <div class="progress-foot">
+            <span class="hint">This can take up to a minute for big cities.</span>
+            <button class="btn btn-sm" type="button" id="cancel-btn">Cancel</button>
+          </div>
+        </div>
+
+        <div class="card summary" id="summary" hidden aria-live="polite"></div>
+
+        <div class="recent" id="recent" hidden>
+          <h3>Recent searches</h3>
+          <div class="recent-list" id="recent-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RESULTS -->
+    <section class="page wide" id="page-results" data-page="results" hidden>
+      <div class="page-head">
+        <div>
+          <h1>Leads</h1>
+          <div class="sub" id="results-sub" aria-live="polite">&nbsp;</div>
+        </div>
+        <div class="actions">
+          <div class="menu-wrap">
+            <button class="btn" type="button" id="export-btn" aria-haspopup="menu" aria-expanded="false">
+              <svg class="i" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Export
+              <svg class="i" viewBox="0 0 24 24" style="width:12px;height:12px"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="menu" id="export-menu" role="menu" hidden>
+              <div class="menu-head" id="export-head">Exports the leads that match your filters</div>
+              <button type="button" role="menuitem" data-fmt="xlsx"><span class="ft xlsx">XLSX</span><span><div class="t">Excel workbook</div><div class="d">Opens in Excel, Google Sheets, Numbers</div></span></button>
+              <button type="button" role="menuitem" data-fmt="csv"><span class="ft csv">CSV</span><span><div class="t">CSV file</div><div class="d">Plain text, works with anything</div></span></button>
+            </div>
+          </div>
+          <a class="btn btn-primary" href="#/search"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New search</a>
+        </div>
+      </div>
+
+      <div class="card filters" role="search" aria-label="Filter leads">
+        <div class="search-field">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <label class="sr-only" for="r-q">Search name, address or phone</label>
+          <input class="input" id="r-q" type="search" placeholder="Search name, address or phone" spellcheck="false">
+        </div>
+        <label class="sr-only" for="r-niche">Business type</label>
+        <select class="select" id="r-niche"><option value="">All business types</option></select>
+        <label class="sr-only" for="r-city">City</label>
+        <select class="select" id="r-city"><option value="">All cities</option></select>
+        <label class="sr-only" for="r-source">Source</label>
+        <select class="select" id="r-source">
+          <option value="">All sources</option>
+          <option value="osm">OpenStreetMap</option>
+          <option value="google">Google</option>
+        </select>
+        <label class="switch">
+          <input type="checkbox" id="r-phone">
+          <span class="track" aria-hidden="true"></span>
+          <span class="switch-label">Has phone</span>
+        </label>
+      </div>
+
+      <div class="status-chips" id="status-chips" role="group" aria-label="Status"></div>
+
+      <div class="note" id="osm-note" style="margin-bottom:12px">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 20h20L12 3z"/><path d="M12 10v4M12 17h.01"/></svg>
+        <div><b>OpenStreetMap "no website" leads are unverified.</b> OSM often misses websites. Open the lead and use the Google Maps link to check before you reach out.</div>
+      </div>
+
+      <div class="card table-card">
+        <div class="table-wrap" id="table-wrap">
+          <table class="grid" id="grid">
+            <thead><tr id="grid-head"></tr></thead>
+            <tbody id="grid-body"></tbody>
+          </table>
+          <div id="grid-empty" hidden></div>
+        </div>
+        <div class="pager" id="pager">
+          <span class="range" id="pg-range"></span>
+          <span class="spacer"></span>
+          <label for="pg-size">Rows</label>
+          <select class="select" id="pg-size">
+            <option>25</option><option selected>50</option><option>100</option><option>200</option>
+          </select>
+          <button class="btn btn-sm" type="button" id="pg-prev" aria-label="Previous page">
+            <svg class="i" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg></button>
+          <button class="btn btn-sm" type="button" id="pg-next" aria-label="Next page">
+            <svg class="i" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- HISTORY -->
+    <section class="page" id="page-history" data-page="history" hidden>
+      <div class="page-head">
+        <div>
+          <h1>History</h1>
+          <div class="sub">Every search you've run. Click one to see its leads.</div>
+        </div>
+      </div>
+      <div class="card" id="runs-card"><div class="runs" id="runs"></div></div>
+    </section>
+
+    <!-- ABOUT -->
+    <section class="page" id="page-about" data-page="about" hidden>
+      <div class="page-head">
+        <div>
+          <h1>About</h1>
+          <div class="sub">AutoSite Lead Finder runs on this computer. Nothing is sent anywhere except the map lookups.</div>
+        </div>
+      </div>
+      <div class="about-grid">
+        <div class="card">
+          <h2>How it works</h2>
+          <p>Type what you want, like <i>"plumbers in Austin TX with a phone number"</i>. The app works out the business type and city, finds the city on the map, and pulls every matching business from OpenStreetMap (free) or Google Places (if you have a key).</p>
+          <p>Each business is checked: does it already have a website? Is it a chain? What's left is your list of leads.</p>
+        </div>
+        <div class="card">
+          <h2>Keyboard shortcuts</h2>
+          <div class="keys">
+            <div class="combo"><kbd>Ctrl</kbd><kbd>K</kbd></div><div>Jump to the search box</div>
+            <div class="combo"><kbd>/</kbd></div><div>Same, when you're not typing</div>
+            <div class="combo"><kbd>Enter</kbd></div><div>Run the search</div>
+            <div class="combo"><kbd>Esc</kbd></div><div>Close the lead panel or a menu, or leave the search box</div>
+            <div class="combo"><kbd>Ctrl</kbd><kbd>Enter</kbd></div><div>Save the open lead</div>
+            <div class="combo"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>L</kbd></div><div>Open this app (desktop shortcut)</div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>About "unverified" leads</h2>
+          <p>OpenStreetMap is volunteer-made. A shop with no website listed there may still have one. Before you contact a lead from OpenStreetMap, open it and click <b>Google Maps</b> to check.</p>
+          <p>Google leads are more reliable, because Google returns the website it knows about.</p>
+        </div>
+        <div class="card">
+          <h2>This install</h2>
+          <dl class="kv" id="about-info"></dl>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>, ODbL</span>
+      <span>AutoSite Lead Finder · runs locally</span>
+    </footer>
+  </main>
+</div>
+
+<div class="backdrop" id="backdrop"></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" aria-hidden="true">
+  <div class="drawer-head">
+    <div style="min-width:0">
+      <h2 id="drawer-title"></h2>
+      <div class="meta" id="drawer-meta"></div>
+    </div>
+    <button class="btn btn-ghost btn-icon" type="button" id="drawer-close" aria-label="Close">
+      <svg class="i" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+  <div class="drawer-foot">
+    <span class="hint"><kbd>Ctrl</kbd> <kbd>Enter</kbd> to save</span>
+    <button class="btn" type="button" id="drawer-cancel">Close</button>
+    <button class="btn btn-primary" type="button" id="drawer-save">Save changes</button>
+  </div>
+</aside>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

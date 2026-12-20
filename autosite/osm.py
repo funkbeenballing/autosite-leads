@@ -1,0 +1,197 @@
+"""OpenStreetMap lead source, through the free Overpass API.
+
+No key, no billing. One query returns every matching business in the area,
+so there is no paging or grid. Coverage is the catch: small shops are often
+missing from OSM, and a shop with no `website` tag may still have a site.
+OSM leads with no website are marked "unverified" so someone checks them.
+
+Data is (c) OpenStreetMap contributors, ODbL. Credit it wherever leads from
+it are shown publicly.
+Usage policy: https://wiki.openstreetmap.org/wiki/Overpass_API#Public_Overpass_API_instances
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Callable
+
+from autosite.places import BBox
+
+OVERPASS_URLS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+]
+USER_AGENT = "autosite-lead-finder/0.1 (+https://github.com/funkbeenballing/autosite-leads)"
+
+Transport = Callable[[str], dict]
+
+
+MSG_UNREACHABLE = "Can't reach OpenStreetMap. Check your internet connection."
+MSG_BUSY = "OpenStreetMap's free server is busy right now. Wait a minute and try again."
+MSG_SLOW = "OpenStreetMap took too long to answer. Try again in a minute."
+MSG_PARTIAL = ("OpenStreetMap only gave a partial answer, so the results would be "
+               "incomplete. Wait a minute and try again.")
+MSG_OTHER = "OpenStreetMap didn't give a usable answer. Try again in a minute."
+
+QUERY_TIMEOUT = 180      # seconds the Overpass server may spend on a query
+CLIENT_TIMEOUT = 120.0   # seconds we wait per mirror
+
+
+class OSMError(RuntimeError):
+    """A failure with a plain-English message; technical text is in `.detail`."""
+
+    def __init__(self, message: str, detail: str = ""):
+        super().__init__(message)
+        self.detail = detail
+
+
+def remark_error(data) -> str | None:
+    """Overpass answers 200 with a "remark" when it ran out of time or memory;
+    the elements are then incomplete. Returns the remark if it reports an error."""
+    remark = data.get("remark") if isinstance(data, dict) else None
+    if isinstance(remark, str) and "error" in remark.lower():
+        return remark
+    return None
+
+
+def remark_kind(remark: str) -> str:
+    low = remark.lower()
+    busy = any(w in low for w in ("timed out", "timeout", "out of memory", "too busy",
+                                  "rate_limit"))
+    return "busy" if busy else "partial"
+
+
+def classify_failure(exc: BaseException) -> tuple[str, str]:
+    """-> (kind, technical detail). kind: unreachable | busy | slow | other."""
+    detail = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, urllib.error.HTTPError):
+        return ("busy" if exc.code in (429, 502, 503, 504) else "other"), f"HTTP {exc.code}"
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+        return classify_failure(exc.reason)[0], detail
+    if isinstance(exc, TimeoutError):
+        return "slow", detail
+    if isinstance(exc, (socket.gaierror, ConnectionError, urllib.error.URLError)):
+        return "unreachable", detail
+    if isinstance(exc, (ValueError, http.client.HTTPException)):
+        return "other", detail
+    if isinstance(exc, OSError):
+        return "unreachable", detail
+    return "other", detail
+
+
+def friendly_message(kinds: list[str]) -> str:
+    """One plain-English sentence for the mix of failures seen."""
+    for kind, msg in (("busy", MSG_BUSY), ("partial", MSG_PARTIAL), ("slow", MSG_SLOW)):
+        if kind in kinds:
+            return msg
+    if kinds and all(k == "unreachable" for k in kinds):
+        return MSG_UNREACHABLE
+    return MSG_OTHER
+
+
+def http_transport(timeout: float = CLIENT_TIMEOUT) -> Transport:
+    def send(query: str) -> dict:
+        data = urllib.parse.urlencode({"data": query}).encode("utf-8")
+        kinds: list[str] = []
+        details: list[str] = []
+        for url in OVERPASS_URLS:
+            req = urllib.request.Request(url, data=data, method="POST",
+                                         headers={"User-Agent": USER_AGENT})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("unexpected answer")
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                kind, detail = classify_failure(e)
+                kinds.append(kind)
+                details.append(f"{url}: {detail}")
+                continue  # busy or down: try the next public instance
+            remark = remark_error(body)
+            if remark:
+                kinds.append(remark_kind(remark))
+                details.append(f"{url}: remark: {remark}")
+                continue
+            return body
+        raise OSMError(friendly_message(kinds), "; ".join(details))
+    return send
+
+
+def build_query(tags: list[str], bbox: BBox, timeout: int = QUERY_TIMEOUT) -> str:
+    box = f"({bbox.south},{bbox.west},{bbox.north},{bbox.east})"
+    parts = "".join(f"nwr{t}{box};" for t in tags)
+    return f"[out:json][timeout:{timeout}];({parts});out center tags;"
+
+
+def _first(tags: dict, *keys: str) -> str | None:
+    for k in keys:
+        v = (tags.get(k) or "").strip()
+        if v:
+            return v.split(";")[0].strip()
+    return None
+
+
+def _address(tags: dict) -> str | None:
+    street = " ".join(x for x in (tags.get("addr:housenumber"), tags.get("addr:street")) if x)
+    city = tags.get("addr:city")
+    state = tags.get("addr:state")
+    zip_ = tags.get("addr:postcode")
+    tail = " ".join(x for x in (state, zip_) if x)
+    parts = [p for p in (street, city, tail) if p]
+    return ", ".join(parts) or None
+
+
+def parse_element(el: dict, category: str, city: str = "") -> dict | None:
+    tags = el.get("tags") or {}
+    name = (tags.get("name") or "").strip()
+    if not name:
+        return None
+    osm_type, osm_id = el["type"], el["id"]
+    address = _address(tags)
+    # Anything tagged as gone or disused is treated as closed.
+    closed = any(k.startswith(("disused:", "abandoned:", "was:")) for k in tags) \
+        or tags.get("opening_hours") == "closed"
+    return {
+        "place_id": f"osm:{osm_type}/{osm_id}",
+        "name": name,
+        "phone": _first(tags, "phone", "contact:phone"),
+        "address": address,
+        "category": category,
+        "town": (tags.get("addr:city") or "").strip() or None,
+        "rating": None,
+        "review_count": None,
+        "website": _first(tags, "website", "contact:website", "url"),
+        # A Google Maps search link, the quickest way to check by hand
+        # whether the shop really has no website.
+        "maps_url": "https://www.google.com/maps/search/?api=1&query="
+                    + urllib.parse.quote_plus(f"{name} {address or city}".strip()),
+        "osm_url": f"https://www.openstreetmap.org/{osm_type}/{osm_id}",
+        "business_status": "CLOSED_PERMANENTLY" if closed else "OPERATIONAL",
+        # A brand tag means a chain or franchise branch.
+        "brand": _brand(tags),
+    }
+
+
+def _brand(tags: dict) -> str | None:
+    brand = _first(tags, "brand")
+    if brand:
+        return brand
+    if (tags.get("brand:wikidata") or "").strip():
+        return "chain"
+    return None
+
+
+def search(transport: Transport, tags: list[str], bbox: BBox, category: str,
+           city: str = "") -> list[dict]:
+    data = transport(build_query(tags, bbox))
+    out = []
+    for el in data.get("elements", []):
+        p = parse_element(el, category, city)
+        if p:
+            out.append(p)
+    return out
