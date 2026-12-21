@@ -796,6 +796,7 @@ function beginTracking(runId, info = {}) {
   search.logCount = 0;
   search.track = { counties: info.counties || [], niches: info.niches || [], pm: null, lastProgress: null, queries: info.queries || 1 };
   $("#summary").hidden = true;
+  syncHomeStrip();
   setCompact(true);
   $("#cancel-btn").disabled = false;
   $("#cancel-btn").textContent = "Cancel";
@@ -1117,12 +1118,14 @@ async function renderSummary(run) {
 function changeSearch() {
   setCompact(false);
   $("#summary").hidden = true;
+  syncHomeStrip();
   if (search.parsed) renderUnderstood();
   $("#q").focus();
 }
 
 function newSearch() {
   $("#summary").hidden = true;
+  syncHomeStrip();
   setCompact(false);
   const q = $("#q");
   q.value = "";
@@ -1148,6 +1151,79 @@ async function loadRecent() {
       h("span", { class: "q" }, runTitle(r)),
       h("span", { class: "meta" }, r.status === "error" ? "failed" : `${fmtInt(r.qualified ?? 0)} leads · ${timeAgo(r.started_at)}`)));
   }
+  loadHomeStrip();
+}
+
+// ---------------------------------------------------------------- home strip
+// "Pick up where you left off" under Recent searches. Stats come from /api/stats
+// (no new server fields); starred leads use the Favorites page's query, newest
+// star first. Shown only when idle (no search running, no summary) and when the
+// database has leads. Built with h(), so lead text is never parsed as HTML.
+
+const home = { seq: 0, total: 0 };
+
+function homeIdle() {
+  return !search.runId && $("#summary").hidden;
+}
+
+/** Show or hide the strip from current state. Makes no requests. */
+function syncHomeStrip() {
+  $("#home-strip").hidden = !(home.total > 0 && currentRoute === "search" && homeIdle());
+}
+
+async function loadHomeStrip() {
+  const my = ++home.seq;
+  const s = await refreshStats();
+  if (my !== home.seq) return;
+  if (!s) { home.total = 0; syncHomeStrip(); return; }
+  home.total = s.total || 0;
+  let favs = [];
+  if (home.total > 0 && s.favorites) {
+    try {
+      const f = new URLSearchParams({ favorite: "1", sort: "favorited_at", dir: "desc", per_page: "5" });
+      favs = (await api("GET", `/api/leads?${f}`)).rows || [];
+    } catch (e) {
+      favs = null;
+    }
+    if (my !== home.seq) return;
+  }
+  $("#home-strip").replaceChildren(...(home.total > 0 ? buildHomeStrip(s, favs) : []));
+  syncHomeStrip();
+}
+
+function homeStat(label, value) {
+  return h("div", { class: "home-stat" },
+    h("div", { class: "v" }, fmtInt(value)),
+    h("div", { class: "k" }, label));
+}
+
+function homeFavRow(l) {
+  const snippet = firstLine(l.notes);
+  return h("button", { type: "button", class: "home-fav", onclick: () => openLead(l) },
+    h("span", { class: "home-fav-name" }, l.name || "Unnamed"),
+    h("span", { class: `home-fav-note${snippet ? "" : " none"}` }, snippet || "No notes yet"));
+}
+
+function buildHomeStrip(s, favs) {
+  const qualified = (s.statuses || {}).qualified || 0;
+  let body;
+  if (favs === null) {
+    body = h("p", { class: "home-empty" }, "Starred leads didn't load. Try again in a moment.");
+  } else if (!favs.length) {
+    body = h("p", { class: "home-empty" }, "No starred leads yet. Tap the star on a lead in Results to keep it here.");
+  } else {
+    body = h("ul", { class: "home-favs" }, ...favs.map((l) => h("li", null, homeFavRow(l))));
+  }
+  return [
+    h("h3", null, "Pick up where you left off"),
+    h("div", { class: "home-stats" },
+      homeStat("Leads saved", s.total || 0),
+      homeStat("Qualified", qualified),
+      homeStat("Favorites", s.favorites || 0),
+      homeStat("Searches run", s.runs || 0)),
+    h("div", { class: "home-sub" }, "Starred leads"),
+    body,
+  ];
 }
 
 pages.search = {
