@@ -15,16 +15,19 @@ from __future__ import annotations
 import http.client
 import json
 import socket
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Callable
 
+from autosite import net
 from autosite.places import BBox
 
 OVERPASS_URLS = [
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ]
 USER_AGENT = "autosite-lead-finder/0.1 (+https://github.com/funkbeenballing/autosite-leads)"
 
@@ -36,10 +39,14 @@ MSG_BUSY = "OpenStreetMap's free server is busy right now. Wait a minute and try
 MSG_SLOW = "OpenStreetMap took too long to answer. Try again in a minute."
 MSG_PARTIAL = ("OpenStreetMap only gave a partial answer, so the results would be "
                "incomplete. Wait a minute and try again.")
+MSG_CERT = ("Your computer couldn't verify OpenStreetMap's security certificate. Run: "
+            ".venv\\Scripts\\python -m pip install --upgrade certifi  then try again.")
+MSG_BROKEN = "OpenStreetMap's servers are having problems right now. Try again later."
 MSG_OTHER = "OpenStreetMap didn't give a usable answer. Try again in a minute."
 
 QUERY_TIMEOUT = 180      # seconds the Overpass server may spend on a query
 CLIENT_TIMEOUT = 120.0   # seconds we wait per mirror
+BUSY_RETRY_WAIT = 5.0    # seconds before retrying the main server once after 'busy'
 
 
 class OSMError(RuntimeError):
@@ -66,9 +73,24 @@ def remark_kind(remark: str) -> str:
     return "busy" if busy else "partial"
 
 
+class BadBody(ValueError):
+    """The server answered 200 but the body wasn't Overpass JSON (an error page)."""
+
+
+def _is_cert_error(exc: BaseException) -> bool:
+    return isinstance(exc, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(exc)
+
+
 def classify_failure(exc: BaseException) -> tuple[str, str]:
-    """-> (kind, technical detail). kind: unreachable | busy | slow | other."""
+    """-> (kind, technical detail).
+    kind: cert | broken | unreachable | busy | slow | other."""
     detail = f"{type(exc).__name__}: {exc}"
+    if _is_cert_error(exc) or (isinstance(exc, urllib.error.URLError)
+                               and _is_cert_error(exc.reason)):
+        return "cert", detail
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError, BadBody)) \
+            or (isinstance(exc, ValueError) and "runtime error" in str(exc)):
+        return "broken", detail
     if isinstance(exc, urllib.error.HTTPError):
         return ("busy" if exc.code in (429, 502, 503, 504) else "other"), f"HTTP {exc.code}"
     if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
@@ -86,7 +108,8 @@ def classify_failure(exc: BaseException) -> tuple[str, str]:
 
 def friendly_message(kinds: list[str]) -> str:
     """One plain-English sentence for the mix of failures seen."""
-    for kind, msg in (("busy", MSG_BUSY), ("partial", MSG_PARTIAL), ("slow", MSG_SLOW)):
+    for kind, msg in (("cert", MSG_CERT), ("busy", MSG_BUSY), ("partial", MSG_PARTIAL),
+                      ("slow", MSG_SLOW), ("broken", MSG_BROKEN)):
         if kind in kinds:
             return msg
     if kinds and all(k == "unreachable" for k in kinds):
@@ -94,30 +117,49 @@ def friendly_message(kinds: list[str]) -> str:
     return MSG_OTHER
 
 
-def http_transport(timeout: float = CLIENT_TIMEOUT) -> Transport:
+def _fetch(url: str, data: bytes, timeout: float) -> dict:
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"User-Agent": USER_AGENT})
+    with net.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    try:
+        body = json.loads(raw)
+    except ValueError as e:
+        snippet = " ".join(raw.split())[:200]
+        raise BadBody(f"answer was not JSON ({e}): {snippet}") from e
+    if not isinstance(body, dict):
+        raise ValueError("unexpected answer")
+    return body
+
+
+def http_transport(timeout: float = CLIENT_TIMEOUT, sleep: Callable[[float], None] | None = None,
+                   busy_wait: float = BUSY_RETRY_WAIT) -> Transport:
     def send(query: str) -> dict:
+        nap = sleep or time.sleep   # looked up per call so tests can patch it
         data = urllib.parse.urlencode({"data": query}).encode("utf-8")
         kinds: list[str] = []
         details: list[str] = []
-        for url in OVERPASS_URLS:
-            req = urllib.request.Request(url, data=data, method="POST",
-                                         headers={"User-Agent": USER_AGENT})
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
-                if not isinstance(body, dict):
-                    raise ValueError("unexpected answer")
-            except (OSError, http.client.HTTPException, ValueError) as e:
-                kind, detail = classify_failure(e)
-                kinds.append(kind)
-                details.append(f"{url}: {detail}")
-                continue  # busy or down: try the next public instance
-            remark = remark_error(body)
-            if remark:
-                kinds.append(remark_kind(remark))
-                details.append(f"{url}: remark: {remark}")
-                continue
-            return body
+        for i, url in enumerate(OVERPASS_URLS):
+            retried = False
+            while True:
+                try:
+                    body = _fetch(url, data, timeout)
+                except (OSError, http.client.HTTPException, ValueError) as e:
+                    kind, detail = classify_failure(e)
+                    if (kind == "busy" and i == 0 and not retried
+                            and isinstance(e, urllib.error.HTTPError)):
+                        retried = True      # the main server is often only briefly busy
+                        nap(busy_wait)
+                        continue
+                    kinds.append(kind)
+                    details.append(f"{url}: {detail}")
+                    break  # busy or down: try the next public instance
+                remark = remark_error(body)
+                if remark:
+                    kinds.append(remark_kind(remark))
+                    details.append(f"{url}: remark: {remark}")
+                    break
+                return body
         raise OSMError(friendly_message(kinds), "; ".join(details))
     return send
 

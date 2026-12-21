@@ -236,6 +236,9 @@ def _run_search_thread(state: AppState, run_id: int, parsed: nlq.ParsedQuery) ->
         if run_id not in state.cancelled:
             try:
                 state.add_log(run_id, f"Stopped: {msg}")
+                detail = getattr(exc, "detail", "")
+                if detail:
+                    state.add_log(run_id, f"Details: {str(detail)[:1000]}")
             except _Cancelled:
                 pass
         if sys.stderr:     # the technical detail goes to app.log, never to the page

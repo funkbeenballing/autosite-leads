@@ -7,7 +7,9 @@ name = "autosite"
 version = "0.1.0"
 description = "Free B2B lead finder for local businesses, using public map data."
 requires-python = ">=3.12"
-dependencies = []
+# certifi: Windows Python trust stores can go stale and reject valid sites;
+# certifi is the standard CA bundle (see autosite/net.py).
+dependencies = ["certifi"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

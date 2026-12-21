@@ -23,7 +23,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable
 
-from autosite import db, osm, presets
+from autosite import db, net, osm, presets
 from autosite.places import BBox
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
@@ -69,7 +69,7 @@ def http_transport(timeout: float = 20.0, min_interval: float = 1.0) -> GeoTrans
         req = urllib.request.Request(url, headers={"User-Agent": osm.USER_AGENT,
                                                    "Accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with net.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except (OSError, http.client.HTTPException, ValueError) as e:
             kind, detail = osm.classify_failure(e)
@@ -229,12 +229,16 @@ def resolve_area(conn: sqlite3.Connection, city: str, transport: GeoTransport | 
                          else _osm_kind(e))
 
     if bbox is None and failures == 2:
-        if all(k == "unreachable" for k in kinds):
+        if "cert" in kinds:
+            msg = osm.MSG_CERT
+        elif all(k == "unreachable" for k in kinds):
             msg = "Can't reach the map services. Check your internet connection."
         elif "busy" in kinds or "partial" in kinds:
             msg = "The free map services are busy right now. Wait a minute and try again."
         elif "slow" in kinds:
             msg = "The map services took too long to answer. Try again in a minute."
+        elif "broken" in kinds:
+            msg = osm.MSG_BROKEN
         else:
             msg = f"I couldn't look up \"{display}\" right now. Try again in a minute."
         raise GeocodeError(msg, "; ".join(problems))
@@ -255,7 +259,8 @@ def resolve_area(conn: sqlite3.Connection, city: str, transport: GeoTransport | 
 
 def _osm_kind(e: osm.OSMError) -> str:
     msg = str(e)
-    for kind, text in (("unreachable", osm.MSG_UNREACHABLE), ("busy", osm.MSG_BUSY),
+    for kind, text in (("cert", osm.MSG_CERT), ("broken", osm.MSG_BROKEN),
+                       ("unreachable", osm.MSG_UNREACHABLE), ("busy", osm.MSG_BUSY),
                        ("partial", osm.MSG_PARTIAL), ("slow", osm.MSG_SLOW)):
         if msg == text:
             return kind

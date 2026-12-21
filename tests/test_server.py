@@ -269,6 +269,19 @@ def test_search_error_is_reported(app):
     assert run_search(app, {"q": "Chicago restaurants"})["status"] == "done"
 
 
+def test_search_error_log_includes_technical_details(app):
+    from autosite import osm
+
+    def boom(query):
+        raise osm.OSMError(osm.MSG_CERT, "https://x: URLError: CERTIFICATE_VERIFY_FAILED")
+    app.app.transports["osm"] = boom
+    run = run_search(app, {"q": "Chicago restaurants"})
+    assert run["status"] == "error" and run["message"] == osm.MSG_CERT
+    assert any(l.startswith("Details: ") and "CERTIFICATE_VERIFY_FAILED" in l for l in run["log"])
+    assert "CERTIFICATE_VERIFY_FAILED" not in run["message"]
+    app.app.transports["osm"] = app.overpass
+
+
 def test_friendly_error_messages():
     from autosite import geocode, osm
     f = web._friendly_error

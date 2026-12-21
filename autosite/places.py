@@ -13,6 +13,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
+from autosite import net
+
 SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 SKU = "text_search_enterprise"
 PAGE_SIZE = 20          # API maximum per page
@@ -92,7 +94,7 @@ def http_transport(api_key: str, timeout: float = 30.0) -> Transport:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with net.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:500]
