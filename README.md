@@ -84,6 +84,10 @@ It opens in its own window, like a normal app.
 - **Favorites**: every lead you have starred, with its newest note and how
   long ago you wrote it. Search by name, phone or note text, and sort by
   recently starred, recent notes or name. Click one to open it.
+- **Pipeline**: a board of your starred leads in columns: Qualified, Site
+  built, Contacted, Won, and Closed (Lost, Opted out). Drag a card to move it,
+  or focus it and press `[` / `]`, or use its **Move** button. Every move has
+  **Undo**. Switch on **All qualified leads** to see unstarred ones too.
 - **History**: your past searches with their counts. Click one to open its
   leads, or press **Run again** to search it once more.
 
@@ -111,8 +115,14 @@ leaves your computer.
   Results page, switch on **Favorites only** to see just the starred ones.
 - **Notes**: open a lead and type in **Add a note** (Ctrl+Enter adds it).
   Each note keeps its date; the newest is on top. **Edit** or **Delete** any
-  note; a deleted note can be brought back with **Undo**. Changing the
-  status in the panel saves at once, also with Undo.
+  note; a deleted note can be brought back with **Undo**. Click a step in
+  the panel's status track (Qualified, Site built, Contacted, Won, or
+  **Other…**) to change the status; it saves at once, also with Undo.
+- **Lead panel shortcuts**: **Copy phone**, **Call**, **Check for a website**
+  (a Google search for the name and city, to verify OpenStreetMap leads) and
+  **Google Maps**. Press `J` / `K` for the next or previous lead.
+- The **Search** page shows "Pick up where you left off": your totals and
+  your latest starred leads with their newest note.
 - Searching again never touches your stars or notes. Excel and CSV exports
   get a **Favorite** column, and the **Notes** column holds every note, oldest
   first, each starting with its date.

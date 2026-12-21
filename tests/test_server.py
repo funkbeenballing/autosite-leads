@@ -660,3 +660,29 @@ def test_patch_lead_notes_adds_a_note_and_keeps_history(app):
     jreq(app, "POST", base + "/notes", {"body": "first"})
     jreq(app, "PATCH", base, {"notes": "second"})
     assert [n["body"] for n in jreq(app, "GET", base + "/notes")[1]["notes"]] == ["second", "first"]
+
+
+# ---------------------------------------------------------------- pipeline board
+
+def test_pipeline_lane_query(app):
+    """The Pipeline page asks for one lane at a time: one status, starred, newest first."""
+    lead = first_lead(app)
+    jreq(app, "PUT", f"/api/leads/{lead['id']}/favorite", {"favorite": True})
+    for status in ("qualified", "site_built", "contacted", "won", "lost", "opted_out"):
+        assert jreq(app, "PATCH", f"/api/leads/{lead['id']}", {"status": status})[0] == 200
+        q = f"status={status}&favorite=1&per_page=100&sort=updated_at&dir=desc"
+        code, data = jreq(app, "GET", f"/api/leads?{q}")
+        assert code == 200 and [r["id"] for r in data["rows"]] == [lead["id"]]
+        assert data["total"] == 1 and data["rows"][0]["status"] == status
+        other = "won" if status != "won" else "lost"
+        assert jreq(app, "GET", f"/api/leads?status={other}&favorite=1")[1]["total"] == 0
+
+
+def test_ui_has_pipeline_and_new_shortcuts():
+    html = (web.STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    js = (web.STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert 'href="#/pipeline"' in html and 'id="page-pipeline"' in html
+    assert 'id="home-strip"' in html
+    for fn in ("async function loadPipeline", "function renderPipeline",
+               "async function openLead(ref, opts", "function homeFavRow"):
+        assert fn in js

@@ -34,6 +34,9 @@ const ICONS = {
   download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
   refresh: '<path d="M20 11a8 8 0 0 0-14.9-4M4 4v4h4M4 13a8 8 0 0 0 14.9 4M20 20v-4h-4"/>',
   star: '<path d="m12 3.5 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1-5.4-3-5.4 3 1.1-6.1-4.5-4.3 6.1-.8z"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/>',
+  chevL: '<path d="m15 6-6 6 6 6"/>',
+  chevR: '<path d="m9 6 6 6-6 6"/>',
   note: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.7A8 8 0 1 1 21 12z"/>',
 };
 
@@ -289,7 +292,7 @@ function onRoute() {
     if (a.dataset.route === name) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
-  const titles = { search: "Search", results: "Leads", favorites: "Favorites", history: "History", about: "About" };
+  const titles = { search: "Search", results: "Leads", favorites: "Favorites", pipeline: "Pipeline", history: "History", about: "About" };
   document.title = `${titles[name]} · AutoSite Leads`;
   const changed = currentRoute !== name;
   currentRoute = name;
@@ -796,6 +799,7 @@ function beginTracking(runId, info = {}) {
   search.logCount = 0;
   search.track = { counties: info.counties || [], niches: info.niches || [], pm: null, lastProgress: null, queries: info.queries || 1 };
   $("#summary").hidden = true;
+  syncHomeStrip();
   setCompact(true);
   $("#cancel-btn").disabled = false;
   $("#cancel-btn").textContent = "Cancel";
@@ -1117,12 +1121,14 @@ async function renderSummary(run) {
 function changeSearch() {
   setCompact(false);
   $("#summary").hidden = true;
+  syncHomeStrip();
   if (search.parsed) renderUnderstood();
   $("#q").focus();
 }
 
 function newSearch() {
   $("#summary").hidden = true;
+  syncHomeStrip();
   setCompact(false);
   const q = $("#q");
   q.value = "";
@@ -1148,6 +1154,79 @@ async function loadRecent() {
       h("span", { class: "q" }, runTitle(r)),
       h("span", { class: "meta" }, r.status === "error" ? "failed" : `${fmtInt(r.qualified ?? 0)} leads · ${timeAgo(r.started_at)}`)));
   }
+  loadHomeStrip();
+}
+
+// ---------------------------------------------------------------- home strip
+// "Pick up where you left off" under Recent searches. Stats come from /api/stats
+// (no new server fields); starred leads use the Favorites page's query, newest
+// star first. Shown only when idle (no search running, no summary) and when the
+// database has leads. Built with h(), so lead text is never parsed as HTML.
+
+const home = { seq: 0, total: 0 };
+
+function homeIdle() {
+  return !search.runId && $("#summary").hidden;
+}
+
+/** Show or hide the strip from current state. Makes no requests. */
+function syncHomeStrip() {
+  $("#home-strip").hidden = !(home.total > 0 && currentRoute === "search" && homeIdle());
+}
+
+async function loadHomeStrip() {
+  const my = ++home.seq;
+  const s = await refreshStats();
+  if (my !== home.seq) return;
+  if (!s) { home.total = 0; syncHomeStrip(); return; }
+  home.total = s.total || 0;
+  let favs = [];
+  if (home.total > 0 && s.favorites) {
+    try {
+      const f = new URLSearchParams({ favorite: "1", sort: "favorited_at", dir: "desc", per_page: "5" });
+      favs = (await api("GET", `/api/leads?${f}`)).rows || [];
+    } catch (e) {
+      favs = null;
+    }
+    if (my !== home.seq) return;
+  }
+  $("#home-strip").replaceChildren(...(home.total > 0 ? buildHomeStrip(s, favs) : []));
+  syncHomeStrip();
+}
+
+function homeStat(label, value) {
+  return h("div", { class: "home-stat" },
+    h("div", { class: "v" }, fmtInt(value)),
+    h("div", { class: "k" }, label));
+}
+
+function homeFavRow(l, ids) {
+  const snippet = firstLine(l.notes);
+  return h("button", { type: "button", class: "home-fav", onclick: () => openLead(l, { list: ids }) },
+    h("span", { class: "home-fav-name" }, l.name || "Unnamed"),
+    h("span", { class: `home-fav-note${snippet ? "" : " none"}` }, snippet || "No notes yet"));
+}
+
+function buildHomeStrip(s, favs) {
+  const qualified = (s.statuses || {}).qualified || 0;
+  let body;
+  if (favs === null) {
+    body = h("p", { class: "home-empty" }, "Starred leads didn't load. Try again in a moment.");
+  } else if (!favs.length) {
+    body = h("p", { class: "home-empty" }, "No starred leads yet. Tap the star on a lead in Results to keep it here.");
+  } else {
+    body = h("ul", { class: "home-favs" }, ...favs.map((l) => h("li", null, homeFavRow(l, favs.map((x) => x.id)))));
+  }
+  return [
+    h("h3", null, "Pick up where you left off"),
+    h("div", { class: "home-stats" },
+      homeStat("Leads saved", s.total || 0),
+      homeStat("Qualified", qualified),
+      homeStat("Favorites", s.favorites || 0),
+      homeStat("Searches run", s.runs || 0)),
+    h("div", { class: "home-sub" }, "Starred leads"),
+    body,
+  ];
 }
 
 pages.search = {
@@ -1827,7 +1906,7 @@ function initResults() {
       return;
     }
     if (e.target.closest("button")) return;     // Enter / Space on the star presses the star
-    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openLead(+tr.dataset.id); }
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openLead(+tr.dataset.id, { list: results.rows.map((x) => x.id) }); }
     if (e.key === "ArrowDown" && tr.nextElementSibling) { tr.nextElementSibling.focus(); e.preventDefault(); }
     if (e.key === "ArrowUp" && tr.previousElementSibling) { tr.previousElementSibling.focus(); e.preventDefault(); }
   });
@@ -2098,7 +2177,7 @@ function renderGrid(page, per, pages) {
   empty.hidden = results.rows.length !== 0;
   for (const r of results.rows) {
     const tr = h("tr", { tabindex: "0", dataset: { id: r.id }, class: r.id === results.activeId ? "active" : null,
-                         onclick: () => openLead(r) },
+                         onclick: () => openLead(r, { list: results.rows.map((x) => x.id) }) },
       ...cols.map((c) => cell(r, c.key)));
     body.append(tr);
   }
@@ -2232,25 +2311,378 @@ function noteIndicator(l) {
     icon("note"), h("span", null, fmtInt(l.note_count)));
 }
 
+// ---------------------------------------------------------------- pipeline
+
+const PL_CAP = 100;
+/** Board order. Keyboard steps follow it, but never step into Opted out by accident. */
+const PL_ORDER = ["qualified", "site_built", "contacted", "won", "lost", "opted_out"];
+const PL_HINT = {
+  qualified: "Starred leads that are ready to work land here.",
+  site_built: "Leads whose demo site is built.",
+  contacted: "Leads you've reached out to.",
+  won: "Closed deals show up here.",
+  lost: "Leads that said no.",
+  opted_out: "Asked not to be contacted.",
+};
+const pipe = { all: false, cols: {}, seq: 0, error: null, loaded: false, chain: new Map(), menu: null };
+try { pipe.all = localStorage.getItem("pipeline.all") === "1"; } catch (e) { /* private mode */ }
+
+async function loadPipeline() {
+  const my = ++pipe.seq;
+  const get = async (status) => {
+    const q = new URLSearchParams({ status, per_page: String(PL_CAP), sort: "updated_at", dir: "desc" });
+    if (!pipe.all) q.set("favorite", "1");
+    const out = await api("GET", `/api/leads?${q}`);
+    return [status, { rows: out.rows || [], total: out.total || 0 }];
+  };
+  try {
+    const got = await Promise.all(PL_ORDER.map(get));
+    if (my !== pipe.seq) return;
+    pipe.cols = Object.fromEntries(got);
+    pipe.error = null;
+  } catch (e) {
+    if (my !== pipe.seq) return;
+    pipe.error = e.message;
+  }
+  pipe.loaded = true;
+  renderPipeline();
+}
+
+function plAnnounce(msg) { const l = $("#pl-live"); if (l) l.textContent = msg; }
+
+function plFind(id) {
+  for (const status of PL_ORDER) {
+    const col = pipe.cols[status];
+    const i = col ? col.rows.findIndex((r) => r.id === id) : -1;
+    if (i >= 0) return { lead: col.rows[i], status, index: i };
+  }
+  return null;
+}
+
+/** Lead ids in the order the board shows them, for next/prev in the drawer. */
+function plIds() {
+  return PL_ORDER.flatMap((s) => (pipe.cols[s] ? pipe.cols[s].rows.map((r) => r.id) : []));
+}
+
+function plPlace(lead, from, to, index = 0) {
+  const a = pipe.cols[from], b = pipe.cols[to];
+  const i = a.rows.indexOf(lead);
+  if (i >= 0) { a.rows.splice(i, 1); a.total = Math.max(0, a.total - 1); }
+  b.rows.splice(index, 0, lead);
+  b.total += 1;
+}
+
+/** Move a lead to another stage: instant on screen, saved in the background, undoable. */
+function plMove(id, to, { undoing = false } = {}) {
+  const run = (pipe.chain.get(id) || Promise.resolve()).then(() => plMoveNow(id, to, undoing));
+  pipe.chain.set(id, run.catch(() => {}));
+  return run;
+}
+
+async function plMoveNow(id, to, undoing) {
+  const at = plFind(id);
+  if (!at || at.status === to) return;
+  const { lead, status: from, index } = at;
+  const prev = { status: lead.status, updated_at: lead.updated_at };
+  lead.status = to;
+  lead.updated_at = new Date().toISOString();
+  plPlace(lead, from, to);
+  renderPipeline({ focus: id, celebrate: to === "won" ? id : null });
+  plAnnounce(`${lead.name} moved to ${STATUS_LABEL[to]}`);
+  let out;
+  try {
+    out = await api("PATCH", `/api/leads/${id}`, { status: to });
+  } catch (e) {
+    Object.assign(lead, prev);
+    plPlace(lead, to, from, index);
+    renderPipeline({ focus: id });
+    toast(`Couldn't move ${lead.name}: ${e.message}`, "err", 6000);
+    return;
+  }
+  Object.assign(lead, { status: out.lead.status, updated_at: out.lead.updated_at, status_reason: out.lead.status_reason });
+  afterLeadChange(out.lead);
+  if (currentRoute === "pipeline") renderPipeline({ keepFocus: true });
+  toast(undoing ? `Moved back to ${STATUS_LABEL[to]}` : `${lead.name} → ${STATUS_LABEL[to]}`, "ok",
+    undoing ? 3800 : 9000,
+    undoing ? null : { label: "Undo", fn: () => plMove(id, from, { undoing: true }) });
+}
+
+/** [ and ] step one stage; Opted out is only reached on purpose (menu or drag). */
+function plStep(id, dir) {
+  const at = plFind(id);
+  if (!at) return;
+  const i = PL_ORDER.indexOf(at.status);
+  let j = i + dir;
+  if (at.status === "opted_out") j = dir < 0 ? PL_ORDER.indexOf("lost") : i;
+  if (j === PL_ORDER.indexOf("opted_out") && dir > 0) j = i;
+  if (j < 0 || j >= PL_ORDER.length || j === i) {
+    plAnnounce(`${at.lead.name} is already at the ${dir < 0 ? "first" : "last"} stage`);
+    toast(dir < 0 ? "Already at the first stage" : "Last stage. Use Move to… for Opted out", "info", 2600);
+    return;
+  }
+  plMove(id, PL_ORDER[j]);
+}
+
+function plCloseMenu(refocus = false) {
+  if (!pipe.menu) return;
+  const { el, btn } = pipe.menu;
+  el.remove();
+  btn.setAttribute("aria-expanded", "false");
+  pipe.menu = null;
+  if (refocus) btn.focus();
+}
+
+function plOpenMenu(btn, lead) {
+  const reopen = pipe.menu && pipe.menu.btn === btn;
+  plCloseMenu();
+  if (reopen) return;
+  const cur = plFind(lead.id);
+  const items = PL_ORDER.map((s) => h("button", {
+    type: "button", role: "menuitem", class: "pl-menu-item", disabled: cur && cur.status === s,
+    onclick: (e) => { e.stopPropagation(); plCloseMenu(); plMove(lead.id, s); },
+  }, STATUS_LABEL[s], cur && cur.status === s ? h("span", { class: "pl-menu-cur" }, "current") : null));
+  const el = h("div", { class: "pl-menu", role: "menu", "aria-label": `Move ${lead.name} to` }, ...items);
+  el.addEventListener("keydown", (e) => {
+    const its = $$(".pl-menu-item:not(:disabled)", el), i = its.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") { e.preventDefault(); its[(i + 1) % its.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); its[(i - 1 + its.length) % its.length].focus(); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); plCloseMenu(true); }
+    else if (e.key === "Tab") plCloseMenu();
+  });
+  btn.setAttribute("aria-expanded", "true");
+  el.style.visibility = "hidden";
+  document.body.append(el);                    // outside the scrolling lane, so it can't be clipped
+  const r = btn.getBoundingClientRect(), mh = el.offsetHeight, mw = el.offsetWidth;
+  const top = r.bottom + 4 + mh > innerHeight - 8 ? Math.max(8, r.top - 4 - mh) : r.bottom + 4;
+  el.style.top = `${top}px`;
+  el.style.left = `${Math.max(8, Math.min(r.right - mw, innerWidth - mw - 8))}px`;
+  el.style.visibility = "";
+  pipe.menu = { el, btn };
+  const first = $$(".pl-menu-item:not(:disabled)", el)[0];
+  if (first) first.focus();
+}
+
+window.addEventListener("resize", () => plCloseMenu());
+document.addEventListener("scroll", () => plCloseMenu(), true);
+document.addEventListener("click", (e) => {
+  if (pipe.menu && !pipe.menu.el.contains(e.target) && !pipe.menu.btn.contains(e.target)) plCloseMenu();
+});
+
+function plStar(lead) {
+  const b = h("button", { type: "button", class: "star-btn", dataset: { lead: lead.id } }, icon("star"));
+  paintStar(b, !!lead.favorite);
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const on = !lead.favorite;
+    lead.favorite = on;                       // our copy; setStar updates the others
+    setStar(lead.id, on);
+  });
+  return b;
+}
+
+function plCard(lead, status) {
+  const note = (lead.notes || "").trim();
+  const noteInd = noteIndicator(lead);
+  if (noteInd && note) noteInd.title = note.length > 140 ? note.slice(0, 140) + "…" : note;
+  const moveBtn = h("button", {
+    type: "button", class: "pl-move", "aria-haspopup": "menu", "aria-expanded": "false",
+    "aria-label": `Move ${lead.name} to another stage`, title: "Move to… ( [ and ] step left and right )",
+  }, "Move", icon("arrowRight"));
+  moveBtn.addEventListener("click", (e) => { e.stopPropagation(); plOpenMenu(moveBtn, lead); });
+  const card = h("div", {
+    class: "pl-card", role: "listitem", tabindex: "-1", draggable: "true",
+    dataset: { id: lead.id, status },
+    "aria-label": `${lead.name}, ${nicheName(lead.niche) || "business"}, ${STATUS_LABEL[status]}`,
+  },
+    h("div", { class: "pl-top" }, h("div", { class: "pl-name", title: lead.name }, lead.name), plStar(lead)),
+    h("div", { class: "pl-meta" }, nicheName(lead.niche) || "—",
+      lead.city ? h("span", { class: "pl-city" }, ` · ${String(lead.city).split(",")[0]}`) : null),
+    lead.phone ? h("div", { class: "pl-phone" }, fmtPhone(lead.phone)) : h("div", { class: "pl-phone none" }, "No phone"),
+    h("div", { class: "pl-foot" },
+      noteInd,
+      h("span", { class: "pl-when", title: lead.updated_at ? new Date(lead.updated_at).toLocaleString() : "" },
+        icon("clock"), timeAgo(lead.updated_at) || "—"),
+      moveBtn));
+  card.addEventListener("click", () => { plCloseMenu(); openLead(lead.id, { list: plIds() }); });
+  card.addEventListener("dragstart", (e) => {
+    plCloseMenu();
+    e.dataTransfer.setData("text/plain", String(lead.id));
+    e.dataTransfer.effectAllowed = "move";
+    card.classList.add("dragging");
+    $("#pl-board").classList.add("dragging");
+  });
+  card.addEventListener("dragend", () => {
+    card.classList.remove("dragging");
+    $("#pl-board").classList.remove("dragging");
+    for (const l of $$(".pl-lane.drop-over")) l.classList.remove("drop-over");
+  });
+  return card;
+}
+
+function plLane(status) {
+  const col = pipe.cols[status] || { rows: [], total: 0 };
+  const label = STATUS_LABEL[status];
+  const list = h("div", { class: "pl-list", role: "list", "aria-label": `${label} leads` });
+  if (!col.rows.length) {
+    list.append(h("div", { class: "pl-empty" },
+      h("b", null, "Drop a lead here"), h("span", null, PL_HINT[status])));
+  }
+  for (const r of col.rows) list.append(plCard(r, status));
+  const lane = h("section", { class: `pl-lane s-${status}`, dataset: { status }, "aria-label": label },
+    h("header", { class: "pl-head" },
+      h("span", { class: `pl-dot s-${status}`, "aria-hidden": "true" }),
+      h("h2", null, label),
+      h("span", { class: "pl-count", "aria-label": plural(col.total, "lead") }, fmtInt(col.total))),
+    list);
+  if (col.total > col.rows.length) {
+    const q = new URLSearchParams({ status });
+    if (!pipe.all) q.set("favorite", "1");
+    lane.append(h("a", { class: "pl-more", href: `#/results?${q}` },
+      `+${fmtInt(col.total - col.rows.length)} more — view in Results`));
+  }
+  lane.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    lane.classList.add("drop-over");
+  });
+  lane.addEventListener("dragleave", (e) => { if (!lane.contains(e.relatedTarget)) lane.classList.remove("drop-over"); });
+  lane.addEventListener("drop", (e) => {
+    e.preventDefault();
+    lane.classList.remove("drop-over");
+    const id = +e.dataTransfer.getData("text/plain");
+    if (id) plMove(id, status);
+  });
+  return lane;
+}
+
+function renderPipeline({ focus = null, celebrate = null, keepFocus = false } = {}) {
+  const board = $("#pl-board");
+  if (!board) return;
+  plCloseMenu();
+  const keep = keepFocus && document.activeElement && document.activeElement.closest
+    ? (document.activeElement.closest(".pl-card") || {}).dataset : null;
+  if (keep) focus = +keep.id;
+  const scroll = Object.fromEntries($$(".pl-lane", board).map((l) => [l.dataset.status, $(".pl-list", l).scrollTop]));
+  const boardX = board.scrollLeft;
+  $("#pl-all").checked = pipe.all;
+  const total = PL_ORDER.reduce((n, s) => n + (pipe.cols[s] ? pipe.cols[s].total : 0), 0);
+  if (pipe.error) {
+    board.replaceChildren(h("div", { class: "empty" }, h("div", { class: "empty-icon" }, icon("alert")),
+      h("h2", null, "Couldn't load the pipeline"), h("p", null, pipe.error),
+      h("button", { class: "btn", type: "button", onclick: () => loadPipeline() }, icon("refresh"), "Try again")));
+    $("#pl-sub").textContent = "";
+    return;
+  }
+  $("#pl-sub").textContent = !pipe.loaded ? "Loading…" : pipe.all
+    ? `${plural(total, "lead")} across every stage`
+    : `${plural(total, "starred lead")} in the pipeline. Star a lead to add it.`;
+  const closed = h("div", { class: "pl-col pl-closed" },
+    h("div", { class: "pl-group-title" }, "Closed"), plLane("lost"), plLane("opted_out"));
+  board.replaceChildren(
+    ...["qualified", "site_built", "contacted", "won"].map((s) => h("div", { class: "pl-col" }, plLane(s))), closed);
+  const old = $("#pl-onboard");
+  if (old) old.remove();
+  if (pipe.loaded && !total && !pipe.all) {
+    board.before(h("div", { class: "pl-onboard", id: "pl-onboard" }, icon("star"),
+      h("div", null, h("b", null, "Nothing starred yet."),
+        " Star the leads you want to work from Results, or show ",
+        h("button", { type: "button", class: "link-btn", onclick: () => { $("#pl-all").click(); } }, "all qualified leads"), ".")));
+  }
+  board.scrollLeft = boardX;
+  for (const l of $$(".pl-lane", board)) $(".pl-list", l).scrollTop = scroll[l.dataset.status] || 0;
+  const cards = $$(".pl-card", board);
+  const target = focus && cards.find((c) => +c.dataset.id === focus);
+  if (target) {
+    target.tabIndex = 0;
+    if (focus) target.focus({ preventScroll: false });
+  } else if (cards[0]) cards[0].tabIndex = 0;
+  if (celebrate && target) plCelebrate(target);
+}
+
+function plCelebrate(card) {
+  card.classList.add("celebrate");
+  const wrap = h("span", { class: "pl-sparks", "aria-hidden": "true" });
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * Math.PI * 2, d = 34 + (i % 3) * 12;
+    wrap.append(h("i", { style: `--dx:${Math.round(Math.cos(a) * d)}px;--dy:${Math.round(Math.sin(a) * d)}px;--c:${i % 3}` }));
+  }
+  card.append(wrap);
+  setTimeout(() => { card.classList.remove("celebrate"); wrap.remove(); }, 1400);
+}
+
+/** Roving focus between cards: ↑↓ in a stage, ←→ to the neighbouring stage. */
+function plMoveFocus(card, key) {
+  const lanes = $$(".pl-lane", $("#pl-board"));
+  const lane = card.closest(".pl-lane"), li = lanes.indexOf(lane);
+  const here = $$(".pl-card", lane), i = here.indexOf(card);
+  let next = null;
+  if (key === "ArrowDown") next = here[i + 1];
+  else if (key === "ArrowUp") next = here[i - 1];
+  else {
+    const step = key === "ArrowRight" ? 1 : -1;
+    for (let j = li + step; j >= 0 && j < lanes.length && !next; j += step) {
+      const cs = $$(".pl-card", lanes[j]);
+      if (cs.length) next = cs[Math.min(i, cs.length - 1)];
+    }
+  }
+  if (!next) return;
+  card.tabIndex = -1;
+  next.tabIndex = 0;
+  next.focus();
+}
+
+function plKey(e) {
+  const card = e.target.closest && e.target.closest(".pl-card");
+  if (!card || e.target !== card) return;
+  const id = +card.dataset.id;
+  if (e.key === "[" || (e.altKey && e.key === "ArrowLeft")) { e.preventDefault(); plStep(id, -1); }
+  else if (e.key === "]" || (e.altKey && e.key === "ArrowRight")) { e.preventDefault(); plStep(id, 1); }
+  else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); card.click(); }
+  else if (e.key.startsWith("Arrow") && !e.altKey && !e.ctrlKey && !e.metaKey) { e.preventDefault(); plMoveFocus(card, e.key); }
+  else if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey) { e.preventDefault(); $(".star-btn", card).click(); }
+  else if (e.key === "m" || e.key === "M") { e.preventDefault(); $(".pl-move", card).click(); }
+}
+
+pages.pipeline = {
+  show(params, changed) {
+    if (!pages.pipeline.wired) {
+      pages.pipeline.wired = true;
+      $("#pl-board").addEventListener("keydown", plKey);
+      $("#pl-all").addEventListener("change", (e) => {
+        pipe.all = e.target.checked;
+        try { localStorage.setItem("pipeline.all", pipe.all ? "1" : "0"); } catch (err) { /* ignore */ }
+        pipe.loaded = false;
+        loadPipeline();
+      });
+    }
+    refreshStats();
+    if (!pipe.loaded || changed) loadPipeline();
+    renderPipeline();
+  },
+};
+
 // ---------------------------------------------------------------- drawer
 
 const MAX_NOTE = 20000;
 const NOTE_COUNTER_FROM = 18000;      // the character counter only shows near the limit
-const drawer = { lead: null, lastFocus: null, notes: null, notesError: null, editing: null, seq: 0 };
+const drawer = { lead: null, lastFocus: null, notes: null, notesError: null, editing: null, seq: 0, list: [] };
 
 /** Open a lead given its object, or its id (fetched when no list has it). */
-async function openLead(ref) {
+async function openLead(ref, opts = {}) {
   let lead = typeof ref === "object" ? ref : findLead(ref);
   if (!lead) {
     try { const out = await api("GET", `/api/leads/${ref}`); lead = out.lead || out; }
     catch (e) { toast(e.message, "err", 6000); return; }
   }
   const id = lead.id;
+  const wasOpen = $("#drawer").classList.contains("open");
+  // The list the drawer was opened from (J / K walk it). Default: the Results grid order.
+  drawer.list = Array.isArray(opts.list) ? opts.list.slice() : results.rows.map((r) => r.id);
   results.activeId = id;
   for (const tr of $$("#grid-body tr")) tr.classList.toggle("active", +tr.dataset.id === id);
   for (const li of $$("#fav-list .fav")) li.classList.toggle("active", +li.dataset.id === id);
   drawer.lead = lead;
-  drawer.lastFocus = document.activeElement;
+  if (!wasOpen) drawer.lastFocus = document.activeElement;
   drawer.notes = null;
   drawer.notesError = null;
   drawer.editing = null;
@@ -2259,8 +2691,31 @@ async function openLead(ref) {
   d.classList.add("open");
   d.setAttribute("aria-hidden", "false");
   $("#backdrop").classList.add("open");
-  setTimeout(() => $("#drawer-close").focus(), 30);
+  if (!wasOpen) setTimeout(() => $("#drawer-close").focus(), 30);
+  else if (!d.contains(document.activeElement) || $("#drawer-body").contains(document.activeElement)) $("#drawer-close").focus();
+  for (const el of $$("#grid-body tr.active, #fav-list .fav.active")) el.scrollIntoView({ block: "nearest" });
   loadNotes();
+}
+
+/** Step to the next (+1) or previous (-1) lead of the list the drawer was opened from. */
+function stepLead(dir) {
+  if (!drawer.lead) return;
+  const i = drawer.list.indexOf(drawer.lead.id), j = i + dir;
+  if (i < 0 || j < 0 || j >= drawer.list.length) return;
+  if (drawerDirty() && !confirm("Discard the note you haven't added?")) return;
+  openLead(drawer.list[j], { list: drawer.list });
+}
+
+function paintDrawerNav() {
+  const i = drawer.lead ? drawer.list.indexOf(drawer.lead.id) : -1, n = drawer.list.length;
+  const pos = $("#drawer-pos");
+  pos.hidden = i < 0;
+  pos.textContent = i < 0 ? "" : `${fmtInt(i + 1)} of ${fmtInt(n)}`;
+  const prev = $("#drawer-prev"), next = $("#drawer-next");
+  prev.disabled = i <= 0;
+  next.disabled = i < 0 || i >= n - 1;
+  prev.title = i > 0 ? "Previous lead (K)" : "This is the first lead in the list";
+  next.title = i >= 0 && i < n - 1 ? "Next lead (J)" : "This is the last lead in the list";
 }
 
 /** Unsaved work in the drawer: text in "Add a note", or a changed edit. */
@@ -2308,13 +2763,109 @@ function safeUrl(u) {
 
 function renderDrawerHead(l) {
   $("#drawer-title").textContent = l.name || "Unnamed business";
+  $("#drawer-sub").textContent = [nicheName(l.niche) || l.category, l.city].filter(Boolean).join(" \u00b7 ");
   const meta = $("#drawer-meta");
-  meta.replaceChildren(...[statusBadge(l.status),
-    h("span", { class: "tag" }, l.source === "osm" ? "OpenStreetMap" : "Google"),
-    l.category ? h("span", { class: "tag" }, l.category) : null].filter(Boolean));
+  meta.replaceChildren(statusBadge(l.status),
+    h("span", { class: "tag" }, l.source === "osm" ? "OpenStreetMap" : "Google"));
   const star = $("#drawer-star");
   star.dataset.lead = l.id;
   paintStar(star, !!l.favorite);
+  paintDrawerNav();
+}
+
+// ---- quick actions
+
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  return new Promise((resolve, reject) => {
+    const ta = h("textarea", { readonly: true, style: "position:fixed;left:-9999px;top:0" });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    ok ? resolve() : reject(new Error("copy blocked"));
+  });
+}
+
+function actionBtn(iconName, label, { href, onclick, disabledWhy, newTab } = {}) {
+  const kids = [icon(iconName), h("span", null, label)];
+  if (disabledWhy) {
+    return h("button", { type: "button", class: "qa-btn", disabled: true, title: disabledWhy }, ...kids);
+  }
+  if (href) return h("a", { class: "qa-btn", href, target: newTab ? "_blank" : null, rel: newTab ? "noopener noreferrer" : null }, ...kids);
+  return h("button", { type: "button", class: "qa-btn", onclick }, ...kids);
+}
+
+function quickActions(l) {
+  const phone = l.phone ? String(l.phone) : "";
+  const noPhone = "No phone number for this lead";
+  const maps = safeUrl(l.maps_url);
+  const q = [l.name, l.city].filter(Boolean).join(" ");
+  return h("div", { class: "qa", role: "group", "aria-label": "Quick actions" },
+    actionBtn("copy", "Copy phone", {
+      disabledWhy: phone ? null : noPhone,
+      onclick: () => copyText(fmtPhone(phone)).then(
+        () => toast("Copied " + fmtPhone(phone), "ok", 2200),
+        () => toast("Couldn't copy. Select the number under Details instead.", "err", 5000)),
+    }),
+    actionBtn("phone", "Call", {
+      disabledWhy: phone ? null : noPhone,
+      href: phone ? `tel:${phone.replace(/[^\d+]/g, "")}` : null,
+    }),
+    actionBtn("search", "Check for a website", {
+      disabledWhy: q ? null : "No business name to search for",
+      href: q ? `https://www.google.com/search?q=${encodeURIComponent(q)}` : null, newTab: true,
+    }),
+    actionBtn("map", "Google Maps", {
+      disabledWhy: maps ? null : "No Google Maps link for this lead",
+      href: maps, newTab: true,
+    }));
+}
+
+// ---- status stepper
+
+const PATH = ["qualified", "site_built", "contacted", "won"];
+const OTHER_STATUSES = STATUSES.filter((s) => !PATH.includes(s));
+
+function paintStepper(l) {
+  const box = $("#d-stepper");
+  if (!box) return;
+  const cur = PATH.indexOf(l.status);
+  $$("[role=radio]", box).forEach((b, i) => {
+    const on = i === cur;
+    b.setAttribute("aria-checked", on ? "true" : "false");
+    b.classList.toggle("on", on);
+    b.classList.toggle("done", cur >= 0 && i < cur);
+    b.tabIndex = on || (cur < 0 && i === 0) ? 0 : -1;
+  });
+  const sel = $("#d-status");
+  sel.value = cur < 0 ? l.status : "";
+  sel.classList.toggle("on", cur < 0);
+}
+
+function statusStepper(l) {
+  const stops = PATH.map((s, i) => h("button", {
+    type: "button", role: "radio", class: "step", dataset: { status: s },
+    onclick: () => changeStatus(s, drawer.lead),
+  }, h("span", { class: "dot" }, icon("check"), h("b", null, String(i + 1))), h("span", { class: "lbl" }, STATUS_LABEL[s])));
+  const track = h("div", { class: "stepper", id: "d-stepper", role: "radiogroup", "aria-labelledby": "d-status-h" }, ...stops);
+  // Arrows move focus; Enter / Space sets the status, so one stray key never changes a lead.
+  track.addEventListener("keydown", (e) => {
+    const i = stops.indexOf(document.activeElement);
+    const k = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (i < 0 || !k) return;
+    e.preventDefault();
+    const n = stops[(i + k + stops.length) % stops.length];
+    for (const b of stops) b.tabIndex = b === n ? 0 : -1;
+    n.focus();
+  });
+  const sel = h("select", { class: "select other", id: "d-status", "aria-label": "Other status" },
+    h("option", { value: "" }, "Other\u2026"),
+    ...OTHER_STATUSES.map((s) => h("option", { value: s }, STATUS_LABEL[s])));
+  sel.addEventListener("change", () => { if (sel.value) changeStatus(sel.value, drawer.lead); });
+  return h("div", { class: "stepwrap" }, track, sel);
 }
 
 function renderDrawer(l) {
@@ -2325,28 +2876,21 @@ function renderDrawer(l) {
   body.scrollTop = 0;
 
   if (l.unverified ?? (l.source === "osm" && !l.website && ["qualified", "new"].includes(l.status))) {
-    body.append(h("div", { class: "note" }, icon("warn"),
-      h("div", null, h("b", null, "Unverified. "), "OpenStreetMap has no website for this business. Check Google Maps before you reach out.")));
+    body.append(h("div", { class: "note compact" }, icon("warn"),
+      h("div", null, h("b", null, "Unverified. "), "OpenStreetMap lists no website. Check before you reach out.")));
   }
 
+  body.append(quickActions(l));
+
   const links = h("div", { class: "links" });
-  const maps = safeUrl(l.maps_url);
-  if (maps) links.append(linkBtn(maps, "map", "Open in Google Maps", "check for a website"));
   const osmUrl = safeUrl(l.osm_url);
   if (osmUrl) links.append(linkBtn(osmUrl, "globe", "View on OpenStreetMap"));
   const site = safeUrl(l.website);
   if (site) links.append(linkBtn(site, "globe", "Website", l.website));
-  if (l.phone) links.append(h("a", { class: "link-btn", href: `tel:${String(l.phone).replace(/[^\d+]/g, "")}` },
-    icon("phone"), h("span", null, fmtPhone(l.phone)), h("span", { class: "sub" }, "call")));
-  body.append(h("div", { class: "dsec" }, h("h3", null, "Links"), links));
+  if (links.children.length) body.append(h("div", { class: "dsec" }, h("h3", null, "Links"), links));
 
-  const statusSel = h("select", { class: "select", id: "d-status" },
-    ...STATUSES.map((s) => h("option", { value: s }, STATUS_LABEL[s])));
-  statusSel.value = l.status;
-  statusSel.addEventListener("change", () => changeStatus(statusSel, l));
-  body.append(h("div", { class: "dsec" },
-    h("h3", null, "Status"),
-    h("div", { class: "field" }, h("label", { class: "sr-only", for: "d-status" }, "Status"), statusSel)));
+  body.append(h("div", { class: "dsec" }, h("h3", { id: "d-status-h" }, "Status"), statusStepper(l)));
+  paintStepper(l);
 
   const ta = h("textarea", { class: "input", id: "d-note-new", rows: "3", maxlength: MAX_NOTE,
                              placeholder: "Who you spoke to, what they said, next step…" });
@@ -2396,30 +2940,36 @@ function afterLeadChange(fresh) {
   if (tr) tr.replaceChildren(...visibleColumns().map((c) => cell(l, c.key)));
   if (drawer.lead && drawer.lead.id === fresh.id) {
     renderDrawerHead(drawer.lead);
-    const sel = $("#d-status");
-    if (sel) sel.value = drawer.lead.status;
+    paintStepper(drawer.lead);
   }
   refreshStats();
   if (currentRoute === "favorites") loadFavorites(true);
   else if (currentRoute === "results") loadFacets();
+  else if (currentRoute === "pipeline" && drawer.lead) loadPipeline();  // status changed from the drawer
 }
 
-async function changeStatus(sel, l) {
-  const prev = l.status, next = sel.value;
+let statusBusy = false;
+
+async function changeStatus(next, l) {
+  if (!l || statusBusy) return;
+  const prev = l.status;
   if (next === prev) return;
-  sel.disabled = true;
+  const box = $("#d-stepper");
+  statusBusy = true;
+  if (box) box.setAttribute("aria-busy", "true");
   let out;
   try {
     out = await api("PATCH", `/api/leads/${l.id}`, { status: next });
   } catch (e) {
-    sel.value = prev;
+    paintStepper(l);
     toast(e.message, "err", 6000);
     return;
   } finally {
-    sel.disabled = false;
+    statusBusy = false;
+    if (box) box.removeAttribute("aria-busy");
   }
   afterLeadChange(out.lead);
-  toast(`Status set to ${STATUS_LABEL[next] || next}`, "ok", 9000, {
+  toast(`${l.name || "Lead"}: ${STATUS_LABEL[next] || next}`, "ok", 9000, {
     label: "Undo", fn: async () => {
       try {
         afterLeadChange((await api("PATCH", `/api/leads/${l.id}`, { status: prev })).lead);
@@ -2591,10 +3141,20 @@ async function restoreNote(n) {
 function initDrawer() {
   $("#drawer-star").append(icon("star"));
   $("#drawer-star").addEventListener("click", () => { if (drawer.lead) toggleStar(drawer.lead.id); });
+  $("#drawer-prev").append(icon("chevL"));
+  $("#drawer-next").append(icon("chevR"));
+  $("#drawer-prev").addEventListener("click", () => stepLead(-1));
+  $("#drawer-next").addEventListener("click", () => stepLead(1));
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#drawer-cancel").addEventListener("click", closeDrawer);
   $("#backdrop").addEventListener("click", closeDrawer);
   $("#drawer").addEventListener("keydown", (e) => {
+    if ((e.key === "j" || e.key === "J" || e.key === "k" || e.key === "K") && !e.ctrlKey && !e.metaKey
+        && !e.altKey && !isTyping(e.target) && drawer.lead) {
+      e.preventDefault();
+      stepLead(e.key.toLowerCase() === "j" ? 1 : -1);
+      return;
+    }
     if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey
         && !isTyping(e.target) && drawer.lead) {
       e.preventDefault();
@@ -2602,7 +3162,7 @@ function initDrawer() {
       return;
     }
     if (e.key === "Tab") {   // keep focus inside the dialog
-      const f = $$("a[href], button:not(:disabled), select, textarea, input", $("#drawer"));
+      const f = $$("a[href], button:not(:disabled):not([tabindex=\"-1\"]), select, textarea, input", $("#drawer"));
       if (!f.length) return;
       if (e.shiftKey && document.activeElement === f[0]) { f[f.length - 1].focus(); e.preventDefault(); }
       else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { f[0].focus(); e.preventDefault(); }
@@ -2627,7 +3187,7 @@ function favRow(l) {
     : h("span", { class: "fav-note none" }, "No notes yet");
   return h("li", {
     class: `fav${drawer.lead && drawer.lead.id === l.id ? " active" : ""}`, dataset: { id: l.id },
-    onclick: (e) => { if (!e.target.closest("a, .star-btn")) openLead(l); },
+    onclick: (e) => { if (!e.target.closest("a, .star-btn")) openLead(l, { list: favs.rows.map((x) => x.id) }); },
   },
     starButton(l),
     h("button", { type: "button", class: "fav-open" },
