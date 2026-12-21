@@ -13,6 +13,7 @@ import difflib
 import re
 from dataclasses import asdict, dataclass, field
 
+from autosite import counties as counties_mod
 from autosite import presets
 
 WEBSITE_VALUES = ("none", "has", "any")
@@ -30,12 +31,21 @@ class ParsedQuery:
     source: str = "auto"           # "auto" | "osm" | "google"
     keyword: str | None = None     # descriptive words we can't search by yet ("mexican")
     warnings: list[str] = field(default_factory=list)
+    niches: list[str] = field(default_factory=list)     # all business types; niche == niches[0]
+    counties: list[str] = field(default_factory=list)   # county FIPS codes (instead of a city)
+    region_id: int | None = None
+    region_name: str | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        keys = self.niches or ([self.niche] if self.niche else [])
+        d["niches"] = list(keys)
         cfg = presets.NICHES.get(self.niche or "")
         d["niche_label"] = cfg["label"] if cfg else (self.niche or None)
-        d["osm_supported"] = bool(cfg and cfg.get("osm"))
+        d["niche_labels"] = [presets.NICHES[k]["label"] if k in presets.NICHES else k
+                             for k in keys]
+        d["osm_supported"] = bool(keys) and all(
+            k in presets.NICHES and presets.NICHES[k].get("osm") for k in keys)
         return d
 
 
@@ -351,6 +361,110 @@ def _split_city_keyword(text: str) -> tuple[str, str]:
     return " ".join(chosen) + state_text, " ".join(keyword)
 
 
+_CONNECTOR_AFTER = re.compile(r"\s*(?:,|\band\b|\bor\b|\bplus\b)\s*")
+_CONNECTOR_BEFORE = re.compile(r"(?:,|\band\b|\bor\b|\bplus\b)\s*$")
+
+
+def _alias_starting(text: str, pos: int) -> tuple[str, int] | None:
+    for alias in presets.ALIASES_LONGEST_FIRST:
+        if text.startswith(alias, pos) and not re.match(r"[\w']", text[pos + len(alias):pos + len(alias) + 1]):
+            return presets.alias_key(alias), pos + len(alias)
+    return None
+
+
+def _alias_ending(text: str, pos: int) -> tuple[str, int] | None:
+    for alias in presets.ALIASES_LONGEST_FIRST:
+        start = pos - len(alias)
+        if start >= 0 and text[start:pos] == alias and not (
+                start > 0 and re.match(r"[\w']", text[start - 1])):
+            return presets.alias_key(alias), start
+    return None
+
+
+def _chain_niches(text: str, key: str, s: int, e: int) -> tuple[list[str], int, int]:
+    """Business types joined to the one found at s..e by "and", "or" or commas:
+    "plumbers and electricians" -> ([plumbers, electricians], span start, span end)."""
+    left: list[str] = []
+    right: list[str] = []
+    lo, hi = s, e
+    while True:
+        m = _CONNECTOR_AFTER.match(text, hi)
+        hit = _alias_starting(text, m.end()) if m else None
+        if not hit:
+            break
+        right.append(hit[0])
+        hi = hit[1]
+    while True:
+        m = _CONNECTOR_BEFORE.search(text[:lo])
+        hit = _alias_ending(text, m.start()) if m else None
+        if not hit and m:
+            hit = _alias_ending(text, len(text[:m.start()].rstrip()))
+        if not hit:
+            break
+        left.insert(0, hit[0])
+        lo = hit[1]
+    keys: list[str] = []
+    for k in left + [key] + right:
+        if k not in keys:
+            keys.append(k)
+    return keys, lo, hi
+
+
+_COUNTY_WORD = re.compile(r"(?<![\w'])(county|parish)(?![\w'])")
+_PREP_END = re.compile(r"\b(?:in|near|around|within|across|throughout|of)\s*$")
+_NAME_STOP = {"in", "near", "around", "within", "across", "throughout", "and", "or", "plus",
+              "of", "the", "for", "with", "without", "that", "who", "have", "has"}
+
+
+def _extract_counties(t: str) -> tuple[str, list[str]]:
+    """Find "<name> County, ST" phrases. Returns the text without them and their FIPS."""
+    found: list[str] = []
+    names = {s["name"].lower(): s["abbr"] for s in counties_mod.states()}
+    pos = 0
+    while True:
+        m = _COUNTY_WORD.search(t, pos)
+        if not m:
+            break
+        pos = m.end()
+        # the state after it: ", wi", " wisconsin"
+        tail = t[m.end():]
+        state_txt, end = "", m.end()
+        sm = re.match(r"\s*,?\s*", tail)
+        rest = tail[sm.end():]
+        for sname in sorted(names, key=len, reverse=True):
+            if rest.startswith(sname) and not re.match(r"[\w']", rest[len(sname):len(sname) + 1]):
+                state_txt, end = sname, m.end() + sm.end() + len(sname)
+                break
+        else:
+            am = re.match(r"([a-z]{2})(?![\w'])", rest)
+            if am and am.group(1).upper() in counties_mod.ABBR_TO_FIPS and (
+                    "," in sm.group(0) or am.group(1) not in ("in", "or", "me")):
+                state_txt, end = am.group(1), m.end() + sm.end() + 2
+        words = list(re.finditer(r"[a-z.'-]+", t[:m.start()]))
+        name_words = []
+        for w in reversed(words[-3:]):
+            if w.group(0) in _NAME_STOP:
+                break
+            name_words.insert(0, w)
+        county = None
+        used = None
+        for n in range(len(name_words), 0, -1):
+            chunk = name_words[len(name_words) - n:]
+            label = " ".join(w.group(0) for w in chunk)
+            county = counties_mod.find(f"{label} {m.group(1)} {state_txt}".strip())
+            if county:
+                used = chunk[0].start()
+                break
+        if not county:
+            continue
+        if county.fips not in found:
+            found.append(county.fips)
+        head = _PREP_END.sub("", t[:used])
+        t = f"{head} , {t[end:]}"
+        pos = len(head) + 3
+    return t, found
+
+
 def parse_query(text: str) -> ParsedQuery:
     raw = text or ""
     pq = ParsedQuery(raw=raw)
@@ -359,6 +473,8 @@ def parse_query(text: str) -> ParsedQuery:
     t = re.sub(r"\b([a-z.]+)-based\b", r"\1 based", t)
     t = _ZIP.sub(" ", t)
     t = re.sub(r"\s+", " ", t).strip()
+    t, pq.counties = _extract_counties(t)
+    t = _squash(t) if pq.counties else t
     if not t:
         pq.warnings.append("Type what you're looking for, e.g. \"Chicago restaurants without websites\".")
         return pq
@@ -425,7 +541,10 @@ def parse_query(text: str) -> ParsedQuery:
     if hit:
         key, s, e = hit
         pq.niche, pq.niche_known = key, True
+        pq.niches = [key]
         if region == "before":
+            pq.niches, s, e = _chain_niches(before, key, s, e)
+            pq.niche = pq.niches[0]
             rest_before = before[:s] + " " + before[e:]
             rest_after = after
         else:
@@ -476,6 +595,7 @@ def parse_query(text: str) -> ParsedQuery:
         niche_text = _squash(niche_text or "")
         if niche_text:
             pq.niche = niche_text
+            pq.niches = [niche_text]
             pq.warnings.append(
                 f"\"{niche_text}\" isn't a business type I know, so I'll search it by "
                 "name. That needs Google Places; OpenStreetMap only covers the listed types.")
@@ -483,8 +603,12 @@ def parse_query(text: str) -> ParsedQuery:
             pq.warnings.append("I couldn't tell what kind of business you want. "
                                "Try e.g. \"restaurants\", \"plumbers\" or \"hair salons\".")
 
-    if pq.city is None and not any("state, not a city" in w for w in pq.warnings):
+    if pq.counties:
+        pq.city = None
+    elif pq.city is None and not any("state, not a city" in w for w in pq.warnings):
         pq.warnings.append("I couldn't find a city. Add one, e.g. \"in Chicago, IL\".")
-    if pq.niche_known and pq.source == "osm" and not presets.NICHES[pq.niche]["osm"]:
-        pq.warnings.append(f"OpenStreetMap has no reliable tag for {pq.niche}; use Google for it.")
+    if pq.source == "osm":
+        for k in pq.niches:
+            if k in presets.NICHES and not presets.NICHES[k]["osm"]:
+                pq.warnings.append(f"OpenStreetMap has no reliable tag for {k}; use Google for it.")
     return pq

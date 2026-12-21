@@ -184,9 +184,10 @@ def test_parse(app):
     assert data["niche"] == "restaurants"
     assert data["city"].startswith("Chicago")
     assert data["website"] == "none"
-    keys = {n["key"] for n in data["niches"]}
+    assert data["niches"] == ["restaurants"] and data["counties"] == []
+    keys = {n["key"] for n in data["known_niches"]}      # the catalogue
     assert "restaurants" in keys and "plumbers" in keys
-    assert all(n["label"] for n in data["niches"])
+    assert all(n["label"] for n in data["known_niches"])
 
 
 def test_search_validation(app):

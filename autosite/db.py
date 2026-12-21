@@ -89,6 +89,15 @@ CREATE TABLE IF NOT EXISTS runs (
     started_at    TEXT NOT NULL,
     finished_at   TEXT
 );
+
+-- Named groups of counties the user draws on the map (JSON list of FIPS codes).
+CREATE TABLE IF NOT EXISTS regions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    counties   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 LEAD_STATUSES = (
@@ -633,3 +642,82 @@ def geocache_put(conn: sqlite3.Connection, key: str, display: str, south: float,
         "created_at) VALUES (?,?,?,?,?,?,?,?)",
         (key, display, south, west, north, east, source, now_iso()))
     conn.commit()
+
+
+# ---------------------------------------------------------------- regions
+
+MAX_REGION_NAME = 60
+
+
+class DuplicateRegion(ValueError):
+    """A region with that name already exists."""
+
+
+def _region_dict(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    try:
+        d["counties"] = [str(x) for x in json.loads(d["counties"])]
+    except ValueError:
+        d["counties"] = []
+    return d
+
+
+def _clean_region(name, counties) -> tuple[str, list[str]]:
+    from autosite import counties as cmod
+    name = " ".join(str(name or "").split())
+    if not name or len(name) > MAX_REGION_NAME:
+        raise ValueError(f"Give the region a name of 1 to {MAX_REGION_NAME} characters.")
+    codes = cmod.normalize_fips(counties if counties is not None else [])
+    if not codes:
+        raise ValueError("Pick at least one county for the region.")
+    if len(codes) > cmod.MAX_REGION_COUNTIES:
+        raise ValueError(f"Pick at most {cmod.MAX_REGION_COUNTIES} counties for a region.")
+    return name, codes
+
+
+def list_regions(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute("SELECT * FROM regions ORDER BY name COLLATE NOCASE").fetchall()
+    return [_region_dict(r) for r in rows]
+
+
+def get_region(conn: sqlite3.Connection, region_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM regions WHERE id = ?", (int(region_id),)).fetchone()
+    return _region_dict(row) if row else None
+
+
+def create_region(conn: sqlite3.Connection, name: str, counties: list[str]) -> dict:
+    name, codes = _clean_region(name, counties)
+    ts = now_iso()
+    try:
+        cur = conn.execute(
+            "INSERT INTO regions (name, counties, created_at, updated_at) VALUES (?,?,?,?)",
+            (name, json.dumps(codes), ts, ts))
+    except sqlite3.IntegrityError:
+        raise DuplicateRegion(f"You already have a region called \"{name}\". "
+                         "Pick another name.") from None
+    conn.commit()
+    return get_region(conn, cur.lastrowid)
+
+
+def update_region(conn: sqlite3.Connection, region_id: int, name: str | None = None,
+                  counties: list[str] | None = None) -> dict | None:
+    """None when there is no such region."""
+    old = get_region(conn, region_id)
+    if old is None:
+        return None
+    new_name, codes = _clean_region(old["name"] if name is None else name,
+                                    old["counties"] if counties is None else counties)
+    try:
+        conn.execute("UPDATE regions SET name=?, counties=?, updated_at=? WHERE id=?",
+                     (new_name, json.dumps(codes), now_iso(), int(region_id)))
+    except sqlite3.IntegrityError:
+        raise DuplicateRegion(f"You already have a region called \"{new_name}\". "
+                         "Pick another name.") from None
+    conn.commit()
+    return get_region(conn, region_id)
+
+
+def delete_region(conn: sqlite3.Connection, region_id: int) -> bool:
+    cur = conn.execute("DELETE FROM regions WHERE id = ?", (int(region_id),))
+    conn.commit()
+    return cur.rowcount > 0

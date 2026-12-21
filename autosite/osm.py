@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import ssl
 import time
@@ -236,4 +237,51 @@ def search(transport: Transport, tags: list[str], bbox: BBox, category: str,
         p = parse_element(el, category, city)
         if p:
             out.append(p)
+    return out
+
+
+_FILTER_PAIR = re.compile(r'\["([^"]+)"="([^"]*)"\]')
+
+
+def match_filter(tags: dict, flt: str) -> bool:
+    """Does an element's tags satisfy one filter like ["shop"="beauty"]["beauty"="nails"]?
+    Every pair must match. A filter with no readable pair never matches."""
+    pairs = _FILTER_PAIR.findall(flt)
+    return bool(pairs) and all((tags or {}).get(k) == v for k, v in pairs)
+
+
+def _latlon(el: dict) -> tuple[float, float] | None:
+    if "lat" in el and "lon" in el:
+        return el["lat"], el["lon"]
+    c = el.get("center") or {}
+    if "lat" in c and "lon" in c:
+        return c["lat"], c["lon"]
+    return None
+
+
+def search_multi(transport: Transport, niche_filters: dict[str, list[str]], bbox: BBox,
+                 labels: dict[str, str], city: str = "") -> list[tuple[str, dict, float, float]]:
+    """ONE Overpass query for several business types: the union of every
+    type's filters. Each element goes to the first type (in the order given)
+    whose filter matches it. -> [(niche_key, place, lat, lon)]; elements with
+    no name or no position are dropped."""
+    tags: list[str] = []
+    for flts in niche_filters.values():
+        for f in flts:
+            if f not in tags:
+                tags.append(f)
+    data = transport(build_query(tags, bbox))
+    out = []
+    for el in data.get("elements", []):
+        etags = el.get("tags") or {}
+        key = next((k for k, flts in niche_filters.items()
+                    if any(match_filter(etags, f) for f in flts)), None)
+        if key is None and len(niche_filters) == 1:
+            key = next(iter(niche_filters))     # e.g. a disused place Overpass returned
+        if key is None:
+            continue
+        pos = _latlon(el)
+        place = parse_element(el, labels.get(key) or key, city)
+        if place and pos:
+            out.append((key, place, pos[0], pos[1]))
     return out

@@ -26,7 +26,67 @@ def cmd_init(args, settings: Settings) -> int:
     return 0
 
 
+def _find_multi(args, settings: Settings, niches: list[str]) -> int:
+    """Several business types and/or counties or a saved region: one service search."""
+    from autosite import counties as counties_mod
+    from autosite import nlq, service
+
+    conn = _conn(settings)
+    try:
+        codes: list[str] = []
+        for text in args.county or []:
+            c = counties_mod.find(text)
+            if c is None:
+                print(f"Error: I couldn't find a county called \"{text}\". Write it like "
+                      "\"Milwaukee County, WI\".", file=sys.stderr)
+                return 2
+            codes.append(c.fips)
+        parsed = nlq.ParsedQuery(raw="", niche=niches[0], niches=niches, niche_known=True,
+                                 source=args.source, website="any")
+        if args.region:
+            region = next((r for r in db.list_regions(conn)
+                           if r["name"].lower() == args.region.strip().lower()), None)
+            if region is None:
+                print(f"Error: no saved region called \"{args.region}\".", file=sys.stderr)
+                return 2
+            codes += region["counties"]
+            parsed.region_name = region["name"]
+        parsed.counties = counties_mod.normalize_fips(codes) if codes else []
+        parsed.city = None if parsed.counties else args.city
+        if not parsed.counties and not parsed.city:
+            print("Error: give --city, --county or --region.", file=sys.stderr)
+            return 2
+
+        def progress(p):
+            if args.verbose:
+                print(f"query {min(p['done'] + 1, p['total'])} of {p['total']}: {p['current']}")
+        summary = service.run_search(conn, settings, parsed, progress=progress,
+                                     log=print if args.verbose else lambda _m: None)
+    except (ValueError, RuntimeError, osm.OSMError, PlacesError, OSError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    print(f"Searched {summary['area']} for {', '.join(summary['niches'])} "
+          f"using {summary['source']} ({summary['queries']} queries).")
+    print(f"Found {summary['found']} ({summary['new']} new, {summary['updated']} updated): "
+          f"{summary['qualified']} without a website.")
+    if summary.get("failed_areas"):
+        print("Skipped (OpenStreetMap didn't answer): " + ", ".join(summary["failed_areas"]))
+    if summary.get("note"):
+        print(summary["note"])
+    return 0
+
+
 def cmd_find(args, settings: Settings) -> int:
+    niches = [n.strip() for n in args.niche.split(",") if n.strip()]
+    if not niches:
+        print("Error: --niche needs at least one business type.", file=sys.stderr)
+        return 2
+    if len(niches) > 1 or args.county or args.region:
+        return _find_multi(args, settings, niches)
+    if not args.city:
+        print("Error: give --city (or --county / --region).", file=sys.stderr)
+        return 2
+    args.niche = niches[0]
     source = args.source
     if source == "auto":
         source = "google" if settings.api_key else "osm"
@@ -212,8 +272,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init", help="create the leads database").set_defaults(func=cmd_init)
 
     f = sub.add_parser("find", help="find businesses (Google Places or OpenStreetMap)")
-    f.add_argument("--niche", required=True, help='e.g. "auto repair"')
-    f.add_argument("--city", required=True, help='e.g. "Milwaukee, WI"')
+    f.add_argument("--niche", required=True,
+                   help='e.g. "auto repair"; several types with commas: "plumbers,electricians"')
+    f.add_argument("--city", help='e.g. "Milwaukee, WI" (or use --county / --region)')
+    f.add_argument("--county", action="append",
+                   help='e.g. "Milwaukee County, WI"; repeat for more counties')
+    f.add_argument("--region", help="the name of a region saved in the app")
     f.add_argument("--source", choices=["auto", "osm", "google"], default="auto",
                    help="lead source: google needs GOOGLE_PLACES_API_KEY; osm is free. "
                         "auto (default) uses google when a key is set, else osm")

@@ -73,13 +73,30 @@
             <span class="parsing" id="parsing" hidden>Reading…</span>
           </div>
           <div class="fields">
-            <div class="field" id="fld-niche">
-              <label for="f-niche">Business type</label>
-              <select class="select" id="f-niche"></select>
+            <div class="field wide" id="fld-niche">
+              <div class="field-head">
+                <span class="label" id="lbl-niche">Business types</span>
+                <span class="selcount" id="niche-count" aria-live="polite"></span>
+                <span class="spacer"></span>
+                <label class="sr-only" for="niche-filter">Filter business types</label>
+                <input class="input input-sm" id="niche-filter" type="search" placeholder="Filter types" spellcheck="false" autocomplete="off">
+                <button class="btn btn-ghost btn-sm" type="button" id="niche-clear">Clear</button>
+              </div>
+              <div class="chips" id="f-niche" role="group" aria-labelledby="lbl-niche"></div>
             </div>
-            <div class="field" id="fld-city">
-              <label for="f-city">City</label>
-              <input class="input" id="f-city" type="text" placeholder="e.g. Chicago, IL" spellcheck="false">
+            <div class="field wide" id="fld-area">
+              <div class="field-head">
+                <span class="label" id="lbl-area">Where</span>
+                <div class="seg" role="radiogroup" aria-labelledby="lbl-area" id="f-area-mode">
+                  <button type="button" role="radio" data-v="city">City</button>
+                  <button type="button" role="radio" data-v="counties">Counties</button>
+                </div>
+              </div>
+              <div id="area-city" class="area-city" data-city="1">
+                <label class="sr-only" for="f-city">City</label>
+                <input class="input" id="f-city" type="text" placeholder="e.g. Chicago, IL" spellcheck="false">
+              </div>
+              <div id="area-counties" class="area-counties" hidden></div>
             </div>
             <div class="field">
               <span class="label" id="lbl-website">Website</span>
@@ -106,6 +123,7 @@
             </div>
           </div>
           <ul class="warnings" id="warnings"></ul>
+          <div class="plan" id="plan-note" aria-live="polite" hidden></div>
           <div class="run-row">
             <span class="cost" id="cost-note"></span>
             <button class="btn btn-primary" type="button" id="run-btn">Run this search</button>
@@ -116,12 +134,31 @@
           <div class="progress-head">
             <div class="spinner" aria-hidden="true"></div>
             <div class="title" id="progress-title">Searching…</div>
-            <div class="elapsed" id="elapsed">0s</div>
+            <div class="elapsed" id="elapsed" title="Time so far">0s</div>
           </div>
-          <div class="bar" aria-hidden="true"></div>
-          <ol class="log" id="log" aria-live="polite" aria-label="Search progress"></ol>
+          <div class="pbar" id="pbar" role="progressbar" aria-label="Search progress" aria-valuemin="0" aria-valuemax="100">
+            <div class="pbar-fill indet" id="pbar-fill"></div>
+          </div>
+          <div class="pstats">
+            <div class="pstep"><span class="pbig" id="p-step">Starting…</span><span class="ppct" id="p-pct"></span></div>
+            <div class="pmeta"><span id="p-found"></span><span id="p-eta"></span></div>
+          </div>
+          <div class="pnow" id="p-now" aria-live="polite"></div>
+          <div class="pmap" id="p-map" hidden>
+            <div class="pmap-box" id="p-map-box"></div>
+            <ul class="pmap-legend" aria-label="Map key">
+              <li><i class="pm-done"></i>Done</li>
+              <li><i class="pm-now"></i>Searching now</li>
+              <li><i class="pm-wait"></i>Waiting</li>
+              <li><i class="pm-fail"></i>Skipped</li>
+            </ul>
+          </div>
+          <details class="pdetails" id="p-details">
+            <summary>Show details</summary>
+            <ol class="log" id="log" aria-live="polite" aria-label="Search log"></ol>
+          </details>
           <div class="progress-foot">
-            <span class="hint">This can take up to a minute for big cities.</span>
+            <span class="hint" id="p-hint">This can take up to a minute for big cities.</span>
             <button class="btn btn-sm" type="button" id="cancel-btn">Cancel</button>
           </div>
         </div>
@@ -164,8 +201,6 @@
           <label class="sr-only" for="r-q">Search name, address or phone</label>
           <input class="input" id="r-q" type="search" placeholder="Search name, address or phone" spellcheck="false">
         </div>
-        <label class="sr-only" for="r-niche">Business type</label>
-        <select class="select" id="r-niche"><option value="">All business types</option></select>
         <label class="sr-only" for="r-city">City</label>
         <select class="select" id="r-city"><option value="">All cities</option></select>
         <label class="sr-only" for="r-source">Source</label>
@@ -182,6 +217,7 @@
       </div>
 
       <div class="status-chips" id="status-chips" role="group" aria-label="Status"></div>
+      <div class="status-chips type-chips" id="type-chips" role="group" aria-label="Business types" hidden></div>
 
       <div class="note" id="osm-note" style="margin-bottom:12px">
         <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 20h20L12 3z"/><path d="M12 10v4M12 17h.01"/></svg>
@@ -234,6 +270,7 @@
         <div class="card">
           <h2>How it works</h2>
           <p>Type what you want, like <i>"plumbers in Austin TX with a phone number"</i>. The app works out the business type and city, finds the city on the map, and pulls every matching business from OpenStreetMap (free) or Google Places (if you have a key).</p>
+          <p>You can pick <b>several business types</b> at once, and search <b>counties</b> instead of a city: click counties on the map, or save your own regions like "Milwaukee metro". Big searches run as several map queries, one after another, with a progress screen.</p>
           <p>Each business is checked: does it already have a website? Is it a chain? What's left is your list of leads.</p>
         </div>
         <div class="card">
@@ -241,9 +278,13 @@
           <div class="keys">
             <div class="combo"><kbd>Ctrl</kbd><kbd>K</kbd></div><div>Jump to the search box</div>
             <div class="combo"><kbd>/</kbd></div><div>Same, when you're not typing</div>
-            <div class="combo"><kbd>Enter</kbd></div><div>Run the search</div>
+            <div class="combo"><kbd>Enter</kbd></div><div>Run the search (on the map: add or remove the focused county)</div>
+            <div class="combo"><kbd>Ctrl</kbd><kbd>Enter</kbd></div><div>Run the search from anywhere on the Search page</div>
+            <div class="combo"><kbd>←</kbd><kbd>↑</kbd><kbd>→</kbd><kbd>↓</kbd></div><div>Move between counties on the map</div>
+            <div class="combo"><kbd>Shift</kbd> + click</div><div>Add a county without ever removing it</div>
+            <div class="combo"><kbd>Ctrl</kbd><kbd>Z</kbd></div><div>Undo the last removal (counties, regions)</div>
             <div class="combo"><kbd>Esc</kbd></div><div>Close the lead panel or a menu, or leave the search box</div>
-            <div class="combo"><kbd>Ctrl</kbd><kbd>Enter</kbd></div><div>Save the open lead</div>
+            <div class="combo"><kbd>Ctrl</kbd><kbd>Enter</kbd></div><div>Save the open lead (when its panel is open)</div>
             <div class="combo"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>L</kbd></div><div>Open this app (desktop shortcut)</div>
           </div>
         </div>
@@ -261,6 +302,7 @@
 
     <footer class="footer">
       <span>Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>, ODbL</span>
+      <span>County boundaries: US Census Bureau via us-atlas</span>
       <span>AutoSite Lead Finder · runs locally</span>
     </footer>
   </main>
