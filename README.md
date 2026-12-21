@@ -81,6 +81,9 @@ It opens in its own window, like a normal app.
   a row for details (Maps link, notes, status). **Export** saves exactly what
   you see (after filters) as **Excel (.xlsx)** or **CSV**. Files go to your
   normal Downloads folder.
+- **Favorites**: every lead you have starred, with its newest note and how
+  long ago you wrote it. Search by name, phone or note text, and sort by
+  recently starred, recent notes or name. Click one to open it.
 - **History**: your past searches with their counts. Click one to open its
   leads, or press **Run again** to search it once more.
 
@@ -97,6 +100,24 @@ Searches for a kind of business the app doesn't know (say "dog walkers")
 can't run on the free map data; the app says so and suggests the closest
 built-in types. For now a search like `mexican restaurants` searches **all
 restaurants**: it can't narrow by cuisine yet.
+
+### Favorites and notes
+
+A small CRM that lives in the same local database as your leads. Nothing
+leaves your computer.
+
+- **Star a lead** with the star in the first column of Results, in its side
+  panel, or by pressing `F` on a focused row. A toast offers **Undo**. On the
+  Results page, switch on **Favorites only** to see just the starred ones.
+- **Notes**: open a lead and type in **Add a note** (Ctrl+Enter adds it).
+  Each note keeps its date; the newest is on top. **Edit** or **Delete** any
+  note; a deleted note can be brought back with **Undo**. Changing the
+  status in the panel saves at once, also with Undo.
+- Searching again never touches your stars or notes. Excel and CSV exports
+  get a **Favorite** column, and the **Notes** column holds every note, oldest
+  first, each starting with its date.
+- Older notes you typed before this feature became the lead's first note
+  automatically.
 
 ### Good to know
 

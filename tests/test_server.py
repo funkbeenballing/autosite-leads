@@ -568,3 +568,95 @@ def test_serve_calls_on_ready(tmp_path, monkeypatch):
 
 def test_binds_loopback_only(app):
     assert app.server_address[0] == "127.0.0.1"
+
+
+# ---------------------------------------------------------------- favorites and notes
+
+def first_lead(app):
+    run_search(app, {"q": "Chicago restaurants"})
+    return jreq(app, "GET", "/api/leads?per_page=1")[1]["rows"][0]
+
+
+def test_favorite_endpoint_filter_and_stats(app):
+    lead = first_lead(app)
+    url = f"/api/leads/{lead['id']}/favorite"
+    assert lead["favorite"] is False and lead["note_count"] == 0
+    status, out = jreq(app, "PUT", url, {"favorite": True})
+    assert status == 200 and out["lead"]["favorite"] is True
+    _, data = jreq(app, "GET", "/api/leads?favorite=true")
+    assert [r["id"] for r in data["rows"]] == [lead["id"]]
+    assert jreq(app, "GET", "/api/stats")[1]["favorites"] == 1
+    assert jreq(app, "GET", "/api/leads?favorite=true&sort=favorited_at&dir=desc")[0] == 200
+    assert jreq(app, "GET", "/api/leads?sort=last_note")[0] == 200
+    assert jreq(app, "PUT", url, {"favorite": False})[1]["lead"]["favorite"] is False
+    assert jreq(app, "GET", "/api/leads?favorite=true")[1]["total"] == 0
+    assert jreq(app, "GET", "/api/stats")[1]["favorites"] == 0
+
+    for bad in ({"favorite": "yes"}, {"favorite": 1}, {}, {"favorite": None}):
+        assert jreq(app, "PUT", url, bad)[0] == 400
+    assert jreq(app, "PUT", "/api/leads/99999/favorite", {"favorite": True})[0] == 404
+    assert jreq(app, "POST", url, {"favorite": True})[0] == 405
+    resp, _ = request(app, "PUT", url, raw=b'{"favorite":true}',
+                      headers={"Content-Type": "text/plain"})
+    assert resp.status == 415
+
+
+def test_notes_endpoints(app):
+    lead = first_lead(app)
+    base = f"/api/leads/{lead['id']}/notes"
+    assert jreq(app, "GET", base) == (200, {"notes": []})
+    html = "Called <b>Bob</b> & \"co\" <script>alert(1)</script>\nline two"
+    status, out = jreq(app, "POST", base, {"body": html})
+    assert status == 201
+    note = out["note"]
+    assert note["body"] == html                       # stored and returned as typed
+    assert out["lead"]["note_count"] == 1 and out["lead"]["notes"] == html
+    assert jreq(app, "GET", base)[1]["notes"][0]["body"] == html
+    assert jreq(app, "GET", f"/api/leads/{lead['id']}")[1]["note_count"] == 1
+
+    status, out = jreq(app, "PATCH", f"/api/notes/{note['id']}", {"body": "edited"})
+    assert status == 200 and out["note"]["body"] == "edited" and out["lead"]["notes"] == "edited"
+
+    status, out = jreq(app, "DELETE", f"/api/notes/{note['id']}")
+    assert status == 200 and out["note"]["deleted_at"] and out["lead"]["note_count"] == 0
+    assert jreq(app, "GET", base)[1]["notes"] == []
+    assert jreq(app, "PATCH", f"/api/notes/{note['id']}", {"body": "zombie"})[0] == 404
+    status, out = jreq(app, "POST", f"/api/notes/{note['id']}/restore", {})
+    assert status == 200 and out["note"]["deleted_at"] is None and out["lead"]["note_count"] == 1
+    assert jreq(app, "GET", base)[1]["notes"][0]["body"] == "edited"
+
+
+def test_notes_errors(app):
+    lead = first_lead(app)
+    base = f"/api/leads/{lead['id']}/notes"
+    for bad in ({}, {"body": ""}, {"body": "   "}, {"body": 5}, {"body": None},
+                {"body": "x" * 20001}):
+        assert jreq(app, "POST", base, bad)[0] == 400
+    note = jreq(app, "POST", base, {"body": "ok"})[1]["note"]
+    assert jreq(app, "PATCH", f"/api/notes/{note['id']}", {"body": " "})[0] == 400
+    assert jreq(app, "PATCH", f"/api/notes/{note['id']}", {})[0] == 400
+    assert jreq(app, "GET", "/api/leads/99999/notes")[0] == 404
+    assert jreq(app, "POST", "/api/leads/99999/notes", {"body": "x"})[0] == 404
+    assert jreq(app, "PATCH", "/api/notes/99999", {"body": "x"})[0] == 404
+    assert jreq(app, "DELETE", "/api/notes/99999")[0] == 404
+    assert jreq(app, "POST", "/api/notes/99999/restore", {})[0] == 404
+    assert jreq(app, "GET", f"/api/notes/{note['id']}")[0] == 405
+    assert jreq(app, "DELETE", base)[0] == 405
+    assert jreq(app, "GET", f"/api/notes/{note['id']}/restore")[0] == 405
+    resp, _ = request(app, "POST", base, raw=b'{"body":"x"}',
+                      headers={"Content-Type": "text/plain"})
+    assert resp.status == 415
+    resp, _ = request(app, "POST", base, {"body": "x"}, headers={"Host": "evil.example"})
+    assert resp.status == 403
+    resp, _ = request(app, "DELETE", f"/api/notes/{note['id']}",
+                      headers={"Origin": "http://evil.example"})
+    assert resp.status == 403
+    assert jreq(app, "GET", base)[1]["notes"][0]["body"] == "ok"      # nothing changed
+
+
+def test_patch_lead_notes_adds_a_note_and_keeps_history(app):
+    lead = first_lead(app)
+    base = f"/api/leads/{lead['id']}"
+    jreq(app, "POST", base + "/notes", {"body": "first"})
+    jreq(app, "PATCH", base, {"notes": "second"})
+    assert [n["body"] for n in jreq(app, "GET", base + "/notes")[1]["notes"]] == ["second", "first"]

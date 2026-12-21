@@ -98,6 +98,18 @@ CREATE TABLE IF NOT EXISTS regions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- Dated notes log per lead. Soft-deleted (deleted_at) so a delete can be undone.
+-- leads.notes caches the newest live note so text search and old code keep working.
+CREATE TABLE IF NOT EXISTS lead_notes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id    INTEGER NOT NULL,
+    body       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lead_notes_lead ON lead_notes(lead_id);
 """
 
 LEAD_STATUSES = (
@@ -155,6 +167,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
             if name == "area":
                 # Before this column, city held the search-area label.
                 conn.execute("UPDATE leads SET area = city WHERE city IS NOT NULL")
+    if "favorite" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
+    if "favorited_at" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN favorited_at TEXT")
     run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}
     if "summary" not in run_cols:
         conn.execute("ALTER TABLE runs ADD COLUMN summary TEXT")
@@ -162,6 +178,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_city ON leads(city)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_niche ON leads(niche)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_area ON leads(area)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_favorite ON leads(favorite)")
+    # The old single notes text becomes the lead's first note (once: a lead
+    # that has any note row, even a deleted one, is left alone).
+    conn.execute(
+        "INSERT INTO lead_notes (lead_id, body, created_at, updated_at) "
+        "SELECT id, TRIM(notes), updated_at, updated_at FROM leads "
+        "WHERE notes IS NOT NULL AND TRIM(notes) <> '' "
+        "AND NOT EXISTS (SELECT 1 FROM lead_notes n WHERE n.lead_id = leads.id)")
     if not conn.execute("SELECT 1 FROM run_leads LIMIT 1").fetchone():
         # Databases from before run membership: one run per lead is all we know.
         conn.execute("INSERT OR IGNORE INTO run_leads (run_id, lead_id) "
@@ -345,6 +369,7 @@ LEAD_FILTERS = {
     "has_phone": "true -> phone present, false -> no phone, empty -> either",
     "q": "text search on name, address, phone, category, notes",
     "run_id": "leads found or refreshed by that run (run_leads)",
+    "favorite": "true -> starred leads only, false -> not starred, empty -> either",
 }
 
 # Sort key -> SQL expression. Only these are ever put into SQL.
@@ -359,6 +384,8 @@ SORT_COLUMNS = {
     "created_at": "created_at",
     "updated_at": "updated_at",
     "source": "source",
+    "favorited_at": "favorited_at",
+    "last_note": "last_note_at",     # select alias, see _LEAD_SELECT
 }
 
 _TRUE = {"1", "true", "yes", "on", "y", "t"}
@@ -436,12 +463,19 @@ def _where(filters: dict | None, *, include_opted_out: bool = False) -> tuple[st
         clauses.append("(phone IS NOT NULL AND phone <> '')")
     elif has_phone is False:
         clauses.append("(phone IS NULL OR phone = '')")
+    favorite = _bool_filter(f.get("favorite"))
+    if favorite is True:
+        clauses.append("favorite = 1")
+    elif favorite is False:
+        clauses.append("favorite = 0")
     q = str(f.get("q") or "").strip()
     if q:
         like = "%" + _like_escape(q) + "%"
         parts = ["name LIKE ? ESCAPE '\\'", "address LIKE ? ESCAPE '\\'",
                  "category LIKE ? ESCAPE '\\'", "notes LIKE ? ESCAPE '\\'",
-                 "city LIKE ? ESCAPE '\\'", "phone LIKE ? ESCAPE '\\'"]
+                 "city LIKE ? ESCAPE '\\'", "phone LIKE ? ESCAPE '\\'",
+                 "id IN (SELECT lead_id FROM lead_notes WHERE deleted_at IS NULL "
+                 "AND body LIKE ? ESCAPE '\\')"]
         params += [like] * len(parts)
         digits = re.sub(r"\D", "", q)
         if len(digits) >= 3:
@@ -462,6 +496,7 @@ def _where(filters: dict | None, *, include_opted_out: bool = False) -> tuple[st
 
 def _lead_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
+    d["favorite"] = bool(d.get("favorite"))
     pid = d.get("place_id") or ""
     d["osm_url"] = ("https://www.openstreetmap.org/" + pid[4:]) if pid.startswith("osm:") else None
     # OSM rows with no website tag may still have a site: someone checks by hand.
@@ -478,13 +513,22 @@ def _order(sort: str, direction: str) -> str:
     return f" ORDER BY ({col} IS NULL OR {col} = '') ASC, {expr} {dirn}, id ASC"
 
 
+# Live-note summary per lead as correlated subqueries (no N+1 queries).
+_LEAD_SELECT = (
+    "SELECT leads.*, "
+    "(SELECT COUNT(*) FROM lead_notes n WHERE n.lead_id = leads.id "
+    "AND n.deleted_at IS NULL) AS note_count, "
+    "(SELECT MAX(n.created_at) FROM lead_notes n WHERE n.lead_id = leads.id "
+    "AND n.deleted_at IS NULL) AS last_note_at FROM leads")
+
+
 def query_leads(conn: sqlite3.Connection, filters: dict | None, *, sort: str = "name",
                 direction: str = "asc", limit: int | None = 100,
                 offset: int = 0) -> tuple[list[dict], int]:
     """One page of leads matching the filters, and the total match count."""
     where, params = _where(filters)
     total = conn.execute(f"SELECT COUNT(*) FROM leads{where}", params).fetchone()[0]
-    sql = f"SELECT * FROM leads{where}{_order(sort, direction)}"
+    sql = f"{_LEAD_SELECT}{where}{_order(sort, direction)}"
     page_params = list(params)
     if limit is not None:
         sql += " LIMIT ? OFFSET ?"
@@ -496,11 +540,18 @@ def query_leads(conn: sqlite3.Connection, filters: dict | None, *, sort: str = "
 def all_matching_leads(conn: sqlite3.Connection, filters: dict | None, *,
                        sort: str = "name", direction: str = "asc") -> list[dict]:
     """Every lead matching the filters (for export), no paging."""
-    return query_leads(conn, filters, sort=sort, direction=direction, limit=None)[0]
+    rows = query_leads(conn, filters, sort=sort, direction=direction, limit=None)[0]
+    log: dict[int, list[str]] = {}
+    for n in conn.execute("SELECT lead_id, body, created_at FROM lead_notes "
+                          "WHERE deleted_at IS NULL ORDER BY created_at, id"):
+        log.setdefault(n["lead_id"], []).append(f"{n['created_at'][:10]} {n['body']}")
+    for r in rows:
+        r["notes_log"] = "\n".join(log.get(r["id"], []))
+    return rows
 
 
 def get_lead(conn: sqlite3.Connection, lead_id: int) -> dict | None:
-    row = conn.execute("SELECT * FROM leads WHERE id = ?", (int(lead_id),)).fetchone()
+    row = conn.execute(f"{_LEAD_SELECT} WHERE id = ?", (int(lead_id),)).fetchone()
     return _lead_dict(row) if row else None
 
 
@@ -533,6 +584,9 @@ def stats(conn: sqlite3.Connection) -> dict:
     return {
         "total": conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0],
         "statuses": status_counts(conn),
+        "favorites": conn.execute(
+            "SELECT COUNT(*) FROM leads WHERE favorite = 1 AND status <> 'opted_out'"
+        ).fetchone()[0],
         "runs": conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0],
         "places_calls_this_month": api_calls_since(conn, month_start),
     }
@@ -540,25 +594,127 @@ def stats(conn: sqlite3.Connection) -> dict:
 
 def update_lead(conn: sqlite3.Connection, lead_id: int, *, status: str | None = None,
                 notes: str | None = None) -> dict | None:
-    """Change a lead's status and/or notes. Returns the row, or None if missing.
-    Raises ValueError for an unknown status."""
+    """Change a lead's status and/or add a note. Returns the row, or None if
+    missing. Raises ValueError for an unknown status.
+
+    `notes` is kept for old callers: non-empty text that differs from the
+    newest note is added as a new note. History is never wiped; empty text
+    does nothing."""
     if status is not None and status not in LEAD_STATUSES:
         raise ValueError(f"unknown status {status!r}; use one of {', '.join(LEAD_STATUSES)}")
     if get_lead(conn, lead_id) is None:
         return None
-    sets, params = [], []
     if status is not None:
-        sets += ["status = ?", "status_reason = ?"]
-        params += [status, "set by hand"]
-    if notes is not None:
-        sets.append("notes = ?")
-        params.append(str(notes))
-    if sets:
-        sets.append("updated_at = ?")
-        params += [now_iso(), int(lead_id)]
-        conn.execute(f"UPDATE leads SET {', '.join(sets)} WHERE id = ?", params)
+        conn.execute("UPDATE leads SET status = ?, status_reason = ?, updated_at = ? "
+                     "WHERE id = ?", (status, MANUAL_REASON, now_iso(), int(lead_id)))
         conn.commit()
+    text = str(notes).strip() if notes is not None else ""
+    if text:
+        latest = conn.execute(
+            "SELECT body FROM lead_notes WHERE lead_id = ? AND deleted_at IS NULL "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (int(lead_id),)).fetchone()
+        if latest is None or latest["body"] != text:
+            add_note(conn, lead_id, text)
     return get_lead(conn, lead_id)
+
+
+# ---------------------------------------------------------------- favorites and notes
+
+MAX_NOTE_CHARS = 20000
+
+
+def set_favorite(conn: sqlite3.Connection, lead_id: int, on: bool) -> dict | None:
+    """Star or unstar a lead. None if there is no such lead. The star time keeps
+    microseconds so "recently starred" orders leads starred in the same second."""
+    cur = conn.execute("UPDATE leads SET favorite = ?, favorited_at = ? WHERE id = ?",
+                       (1 if on else 0,
+                        datetime.now(timezone.utc).isoformat() if on else None, int(lead_id)))
+    conn.commit()
+    return get_lead(conn, lead_id) if cur.rowcount else None
+
+
+def _note_dict(row: sqlite3.Row) -> dict:
+    return dict(row)
+
+
+def _get_note(conn: sqlite3.Connection, note_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM lead_notes WHERE id = ?", (int(note_id),)).fetchone()
+
+
+def _sync_latest_note(conn: sqlite3.Connection, lead_id: int) -> None:
+    """Keep leads.notes as a cache of the newest live note and bump updated_at."""
+    conn.execute(
+        "UPDATE leads SET updated_at = ?, notes = (SELECT body FROM lead_notes "
+        "WHERE lead_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC "
+        "LIMIT 1) WHERE id = ?", (now_iso(), int(lead_id), int(lead_id)))
+
+
+def _clean_note(body) -> str:
+    text = str(body if body is not None else "").strip()
+    if not text:
+        raise ValueError("Write something in the note first.")
+    if len(text) > MAX_NOTE_CHARS:
+        raise ValueError(f"Notes are too long ({MAX_NOTE_CHARS:,} characters max).")
+    return text
+
+
+def list_notes(conn: sqlite3.Connection, lead_id: int) -> list[dict]:
+    """Live notes for a lead, newest first."""
+    rows = conn.execute(
+        "SELECT * FROM lead_notes WHERE lead_id = ? AND deleted_at IS NULL "
+        "ORDER BY created_at DESC, id DESC", (int(lead_id),)).fetchall()
+    return [_note_dict(r) for r in rows]
+
+
+def add_note(conn: sqlite3.Connection, lead_id: int, body: str) -> dict | None:
+    """Add a note. ValueError if empty or too long; None if no such lead."""
+    text = _clean_note(body)
+    if conn.execute("SELECT 1 FROM leads WHERE id = ?", (int(lead_id),)).fetchone() is None:
+        return None
+    ts = now_iso()
+    cur = conn.execute("INSERT INTO lead_notes (lead_id, body, created_at, updated_at) "
+                       "VALUES (?,?,?,?)", (int(lead_id), text, ts, ts))
+    _sync_latest_note(conn, lead_id)
+    conn.commit()
+    return _note_dict(_get_note(conn, cur.lastrowid))
+
+
+def update_note(conn: sqlite3.Connection, note_id: int, body: str) -> dict | None:
+    """Edit a live note's text. None if the note is missing or deleted."""
+    text = _clean_note(body)
+    row = _get_note(conn, note_id)
+    if row is None or row["deleted_at"] is not None:
+        return None
+    conn.execute("UPDATE lead_notes SET body = ?, updated_at = ? WHERE id = ?",
+                 (text, now_iso(), int(note_id)))
+    _sync_latest_note(conn, row["lead_id"])
+    conn.commit()
+    return _note_dict(_get_note(conn, note_id))
+
+
+def delete_note(conn: sqlite3.Connection, note_id: int) -> dict | None:
+    """Soft-delete a note (restore_note undoes it). None if missing."""
+    row = _get_note(conn, note_id)
+    if row is None:
+        return None
+    if row["deleted_at"] is None:
+        conn.execute("UPDATE lead_notes SET deleted_at = ? WHERE id = ?",
+                     (now_iso(), int(note_id)))
+        _sync_latest_note(conn, row["lead_id"])
+        conn.commit()
+    return _note_dict(_get_note(conn, note_id))
+
+
+def restore_note(conn: sqlite3.Connection, note_id: int) -> dict | None:
+    """Bring back a deleted note. None if missing."""
+    row = _get_note(conn, note_id)
+    if row is None:
+        return None
+    if row["deleted_at"] is not None:
+        conn.execute("UPDATE lead_notes SET deleted_at = NULL WHERE id = ?", (int(note_id),))
+        _sync_latest_note(conn, row["lead_id"])
+        conn.commit()
+    return _note_dict(_get_note(conn, note_id))
 
 
 # ---------------------------------------------------------------- runs

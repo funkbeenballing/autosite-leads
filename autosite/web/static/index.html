@@ -34,6 +34,7 @@
     <nav class="nav" aria-label="Main">
       <a href="#/search" data-route="search"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="lbl">Search</span><span class="live-dot" id="nav-live" hidden title="A search is running"></span></a>
       <a href="#/results" data-route="results"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/></svg><span class="lbl">Results</span><span class="count" id="nav-count"></span></a>
+      <a href="#/favorites" data-route="favorites"><svg class="i" viewBox="0 0 24 24"><path d="m12 3.5 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1-5.4-3-5.4 3 1.1-6.1-4.5-4.3 6.1-.8z"/></svg><span class="lbl">Favorites</span><span class="count" id="nav-fav-count"></span></a>
       <a href="#/history" data-route="history"><svg class="i" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg><span class="lbl">History</span></a>
       <a href="#/about" data-route="about"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg><span class="lbl">About</span></a>
     </nav>
@@ -198,8 +199,8 @@
       <div class="card filters" role="search" aria-label="Filter leads">
         <div class="search-field">
           <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <label class="sr-only" for="r-q">Search name, address or phone</label>
-          <input class="input" id="r-q" type="search" placeholder="Search name, address or phone" spellcheck="false">
+          <label class="sr-only" for="r-q">Search name, address, phone or notes</label>
+          <input class="input" id="r-q" type="search" placeholder="Search name, address, phone or notes" spellcheck="false">
         </div>
         <label class="sr-only" for="r-city">City</label>
         <select class="select" id="r-city"><option value="">All cities</option></select>
@@ -213,6 +214,11 @@
           <input type="checkbox" id="r-phone">
           <span class="track" aria-hidden="true"></span>
           <span class="switch-label">Has phone</span>
+        </label>
+        <label class="switch">
+          <input type="checkbox" id="r-fav">
+          <span class="track" aria-hidden="true"></span>
+          <span class="switch-label">Favorites only</span>
         </label>
       </div>
 
@@ -247,6 +253,33 @@
       </div>
     </section>
 
+    <!-- FAVORITES -->
+    <section class="page" id="page-favorites" data-page="favorites" hidden>
+      <div class="page-head">
+        <div>
+          <h1>Favorites</h1>
+          <div class="sub" id="fav-sub" aria-live="polite">&nbsp;</div>
+        </div>
+      </div>
+      <div class="card filters" role="search" aria-label="Search favorites">
+        <div class="search-field">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <label class="sr-only" for="fav-q">Search favorites by name, phone or notes</label>
+          <input class="input" id="fav-q" type="search" placeholder="Search name, phone or notes" spellcheck="false">
+        </div>
+        <label class="sr-only" for="fav-sort">Sort favorites</label>
+        <select class="select" id="fav-sort">
+          <option value="starred">Recently starred</option>
+          <option value="notes">Recent notes</option>
+          <option value="name">Name</option>
+        </select>
+      </div>
+      <div class="card fav-card" id="fav-card" aria-busy="false">
+        <ul class="fav-list" id="fav-list"></ul>
+        <div id="fav-empty" hidden></div>
+      </div>
+    </section>
+
     <!-- HISTORY -->
     <section class="page" id="page-history" data-page="history" hidden>
       <div class="page-head">
@@ -272,6 +305,7 @@
           <p>Type what you want, like <i>"plumbers in Austin TX with a phone number"</i>. The app works out the business type and city, finds the city on the map, and pulls every matching business from OpenStreetMap (free) or Google Places (if you have a key).</p>
           <p>You can pick <b>several business types</b> at once, and search <b>counties</b> instead of a city: click counties on the map, or save your own regions like "Milwaukee metro". Big searches run as several map queries, one after another, with a progress screen.</p>
           <p>Each business is checked: does it already have a website? Is it a chain? What's left is your list of leads.</p>
+          <p>Click the <b>star</b> on a lead to keep it on your <b>Favorites</b> page, and use the lead's panel to keep a dated log of notes. Both are saved in the database on this computer.</p>
         </div>
         <div class="card">
           <h2>Keyboard shortcuts</h2>
@@ -284,7 +318,8 @@
             <div class="combo"><kbd>Shift</kbd> + click</div><div>Add a county without ever removing it</div>
             <div class="combo"><kbd>Ctrl</kbd><kbd>Z</kbd></div><div>Undo the last removal (counties, regions)</div>
             <div class="combo"><kbd>Esc</kbd></div><div>Close the lead panel or a menu, or leave the search box</div>
-            <div class="combo"><kbd>Ctrl</kbd><kbd>Enter</kbd></div><div>Save the open lead (when its panel is open)</div>
+            <div class="combo"><kbd>F</kbd></div><div>Star or unstar the focused lead (in the list, or in its panel)</div>
+            <div class="combo"><kbd>Ctrl</kbd><kbd>Enter</kbd></div><div>Add the note, or save the note you're editing (lead panel)</div>
             <div class="combo"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>L</kbd></div><div>Open this app (desktop shortcut)</div>
           </div>
         </div>
@@ -315,15 +350,17 @@
       <h2 id="drawer-title"></h2>
       <div class="meta" id="drawer-meta"></div>
     </div>
-    <button class="btn btn-ghost btn-icon" type="button" id="drawer-close" aria-label="Close">
-      <svg class="i" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
-    </button>
+    <div class="head-actions">
+      <button class="btn btn-ghost btn-icon star-btn" type="button" id="drawer-star"></button>
+      <button class="btn btn-ghost btn-icon" type="button" id="drawer-close" aria-label="Close">
+        <svg class="i" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
   </div>
   <div class="drawer-body" id="drawer-body"></div>
   <div class="drawer-foot">
-    <span class="hint"><kbd>Ctrl</kbd> <kbd>Enter</kbd> to save</span>
+    <span class="hint">Changes save automatically</span>
     <button class="btn" type="button" id="drawer-cancel">Close</button>
-    <button class="btn btn-primary" type="button" id="drawer-save">Save changes</button>
   </div>
 </aside>
 
