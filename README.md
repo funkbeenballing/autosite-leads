@@ -204,8 +204,12 @@ Tests use a fake Places API and never spend requests.
 - Map data (c) [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
   available under the ODbL. Credit OpenStreetMap if you show or share leads
   that came from it.
+- County boundaries come from the US Census Bureau (public domain) through
+  [us-atlas](https://github.com/topojson/us-atlas) (ISC license, see
+  `autosite/web/static/us-atlas-LICENSE.txt`).
 - The free OpenStreetMap servers (Overpass and Nominatim) are shared and run
-  by volunteers. Use the tool lightly: a few searches at a time, not bulk
+  by volunteers. County searches run one query at a time with a pause in
+  between, capped at 60 queries a search. Use the tool lightly: a few searches at a time, not bulk
   scraping. Heavy use can get you blocked. See the
   [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/).
 - If you use Google Places, follow Google's terms, which limit storing and
