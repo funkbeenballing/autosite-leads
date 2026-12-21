@@ -107,6 +107,11 @@ restaurants**: it can't narrow by cuisine yet.
   `%LOCALAPPDATA%\AutoSite\app.log`.)
 - **"Overpass is busy" or a timeout**: OpenStreetMap's free server is
   shared. Wait a minute and search again.
+- **Searches fail with a certificate message** ("couldn't verify OpenStreetMap's
+  security certificate"): Python on this PC has an out-of-date list of trusted
+  certificates. In PowerShell in your AutoSite folder run
+  `.venv\Scripts\python -m pip install -e ".[dev]"` (this pulls in `certifi`)
+  or `.venv\Scripts\python -m pip install --upgrade certifi`, then search again.
 - **The shortcut or Ctrl+Alt+L stopped working** (for example after moving
   the project folder): in that folder run
   `.venv\Scripts\python -m autosite shortcut` again.

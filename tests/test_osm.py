@@ -115,6 +115,8 @@ import http.client
 import io
 import json
 import socket
+import ssl
+import types
 import urllib.error
 
 
@@ -135,11 +137,20 @@ class _Resp:
                 else json.dumps(self.payload).encode())
 
 
+@pytest.fixture(autouse=True)
+def naps(monkeypatch):
+    """Never really sleep; record the waits."""
+    waits = []
+    monkeypatch.setattr(osm, "time", types.SimpleNamespace(sleep=waits.append))
+    return waits
+
+
 def _patch_urlopen(monkeypatch, outcomes):
     """outcomes: one per mirror call; an exception is raised, anything else is returned."""
     seen = []
 
-    def fake_urlopen(req, timeout=None):
+    def fake_urlopen(req, timeout=None, **kw):
+        assert kw.get('context') is not None   # always via autosite.net
         seen.append((req.full_url, timeout))
         out = outcomes[min(len(seen), len(outcomes)) - 1]
         if isinstance(out, BaseException):
@@ -216,3 +227,57 @@ def test_bad_json_and_non_object_fail(monkeypatch):
 def test_first_mirror_down_second_ok(monkeypatch):
     _patch_urlopen(monkeypatch, [OSError("down"), {"elements": [1]}])
     assert osm.http_transport()("q") == {"elements": [1]}
+
+
+CERT = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate has expired")
+
+
+@pytest.mark.parametrize("exc", [
+    urllib.error.URLError(CERT),
+    urllib.error.URLError(ssl.SSLError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed")),
+    CERT,
+])
+def test_cert_errors_are_their_own_kind(monkeypatch, exc):
+    assert osm.classify_failure(exc)[0] == "cert"
+    _patch_urlopen(monkeypatch, [exc])
+    with pytest.raises(osm.OSMError) as e:
+        osm.http_transport()("q")
+    assert str(e.value) == osm.MSG_CERT
+    assert "pip install --upgrade certifi" in osm.MSG_CERT
+    assert "CERTIFICATE_VERIFY_FAILED" in e.value.detail
+    assert all(u in e.value.detail for u in osm.OVERPASS_URLS)
+
+
+def test_cert_beats_other_failures():
+    assert osm.friendly_message(["busy", "cert", "broken"]) == osm.MSG_CERT
+
+
+def test_error_page_with_200_is_broken(monkeypatch):
+    page = b"runtime error: open64: 2 No such file or directory /opt/osm/db//osm3s_osm_base"
+    _patch_urlopen(monkeypatch, [page])
+    with pytest.raises(osm.OSMError) as e:
+        osm.http_transport()("q")
+    assert str(e.value) == osm.MSG_BROKEN
+    assert "open64" in e.value.detail
+    assert osm.classify_failure(json.JSONDecodeError("x", "y", 0))[0] == "broken"
+
+
+def test_busy_main_server_is_retried_once_after_a_wait(monkeypatch, naps):
+    busy = urllib.error.HTTPError("u", 429, "Too Many", {}, io.BytesIO())
+    seen = _patch_urlopen(monkeypatch, [busy, {"elements": [1]}])
+    assert osm.http_transport()("q") == {"elements": [1]}
+    assert naps == [osm.BUSY_RETRY_WAIT]
+    assert [u for u, _ in seen] == [osm.OVERPASS_URLS[0]] * 2
+
+
+def test_busy_twice_moves_on_to_the_backup(monkeypatch, naps):
+    busy = urllib.error.HTTPError("u", 504, "Gateway", {}, io.BytesIO())
+    seen = _patch_urlopen(monkeypatch, [busy, busy, {"elements": []}])
+    assert osm.http_transport()("q") == {"elements": []}
+    assert [u for u, _ in seen] == [osm.OVERPASS_URLS[0]] * 2 + [osm.OVERPASS_URLS[1]]
+    assert len(naps) == 1      # one retry only, none for the backup
+
+
+def test_mirror_list():
+    assert osm.OVERPASS_URLS[0] == "https://overpass-api.de/api/interpreter"
+    assert not any("kumi" in u for u in osm.OVERPASS_URLS)
