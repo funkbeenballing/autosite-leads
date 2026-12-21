@@ -37,6 +37,7 @@ EXPORT_COLUMNS: list[tuple[str, str]] = [
     ("review_count", "Reviews"),
     ("created_at", "Added"),
     ("id", "Lead #"),
+    ("favorite", "Favorite"),
 ]
 LINK_COLUMNS = {"maps_url", "website"}
 NUMBER_COLUMNS = {"rating", "review_count", "id"}
@@ -87,6 +88,11 @@ def _cell_value(key: str, row: dict):
         unverified = (row.get("source") == "osm" and row.get("status") == "qualified"
                       and not row.get("website"))
         return UNVERIFIED if unverified else ""
+    if key == "favorite":
+        return "Yes" if value else ""
+    if key == "notes":
+        # All live notes, oldest first, each led by its date (see db.all_matching_leads).
+        return row["notes_log"] if "notes_log" in row else value
     if key == "source":
         return SOURCE_LABELS.get(value, value or "")
     if key == "created_at":

@@ -33,6 +33,8 @@ const ICONS = {
   history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
   download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
   refresh: '<path d="M20 11a8 8 0 0 0-14.9-4M4 4v4h4M4 13a8 8 0 0 0 14.9 4M20 20v-4h-4"/>',
+  star: '<path d="m12 3.5 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1-5.4-3-5.4 3 1.1-6.1-4.5-4.3 6.1-.8z"/>',
+  note: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.7A8 8 0 1 1 21 12z"/>',
 };
 
 function icon(name, cls = "i") {
@@ -82,6 +84,19 @@ function timeAgo(iso) {
   if (s < 3600) return `${Math.round(s / 60)} min ago`;
   if (s < 86400) return `${Math.round(s / 3600)} h ago`;
   if (s < 86400 * 7) return `${Math.round(s / 86400)} d ago`;
+  return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+
+/** "2 days ago" style time for notes; older than a month falls back to the date. */
+function relTime(iso) {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "";
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  const ago = (n, w) => `${n} ${w}${n === 1 ? "" : "s"} ago`;
+  if (s < 45) return "just now";
+  if (s < 3600) return ago(Math.max(1, Math.round(s / 60)), "minute");
+  if (s < 86400) return ago(Math.round(s / 3600), "hour");
+  if (s < 86400 * 30) return ago(Math.round(s / 86400), "day");
   return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
@@ -274,7 +289,7 @@ function onRoute() {
     if (a.dataset.route === name) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
-  const titles = { search: "Search", results: "Leads", history: "History", about: "About" };
+  const titles = { search: "Search", results: "Leads", favorites: "Favorites", history: "History", about: "About" };
   document.title = `${titles[name]} · AutoSite Leads`;
   const changed = currentRoute !== name;
   currentRoute = name;
@@ -290,6 +305,7 @@ async function refreshStats() {
     app.stats = s;
     if (Array.isArray(s.niches)) setNiches(s.niches);
     $("#nav-count").textContent = s.total ? fmtInt(s.total) : "";
+    $("#nav-fav-count").textContent = s.favorites ? fmtInt(s.favorites) : "";
     return s;
   } catch (e) {
     return null;
@@ -1702,6 +1718,7 @@ async function deleteRegion(r) {
 // ================================================================= RESULTS
 
 const COLUMNS = [
+  { key: "favorite", label: "Favorite" },
   { key: "name", label: "Business", sort: "name" },
   { key: "phone", label: "Phone", sort: "phone" },
   { key: "address", label: "Address" },
@@ -1712,7 +1729,7 @@ const COLUMNS = [
   { key: "created_at", label: "Added", sort: "created_at" },
 ];
 
-const FILTER_KEYS = ["q", "status", "niche", "city", "source", "website", "has_phone", "run_id"];
+const FILTER_KEYS = ["q", "status", "niche", "city", "source", "website", "has_phone", "run_id", "favorite"];
 
 const results = {
   f: new URLSearchParams(),
@@ -1759,7 +1776,9 @@ function renderHead() {
   head.replaceChildren();
   for (const c of cols) {
     const th = h("th", { scope: "col", class: `col-${c.key}`, dataset: { key: c.key } });
-    if (c.sort) {
+    if (c.key === "favorite") {
+      th.append(h("span", { class: "plain star-head", title: "Favorite" }, icon("star"), h("span", { class: "sr-only" }, "Favorite")));
+    } else if (c.sort) {
       th.append(h("button", { type: "button", onclick: () => toggleSort(c.sort) }, c.label, icon("arrowUp", "i arrow")));
     } else {
       th.append(h("span", { class: "plain" }, c.label));
@@ -1775,6 +1794,7 @@ function initResults() {
   $("#r-city").addEventListener("change", (e) => setFilter({ city: e.target.value }));
   $("#r-source").addEventListener("change", (e) => setFilter({ source: e.target.value }));
   $("#r-phone").addEventListener("change", (e) => setFilter({ has_phone: e.target.checked }));
+  $("#r-fav").addEventListener("change", (e) => setFilter({ favorite: e.target.checked }));
   $("#pg-size").addEventListener("change", (e) => setFilter({ per_page: e.target.value }));
   $("#pg-prev").addEventListener("click", () => setFilter({ page: Math.max(1, +rget("page", 1) - 1) }, { resetPage: false }));
   $("#pg-next").addEventListener("click", () => setFilter({ page: +rget("page", 1) + 1 }, { resetPage: false }));
@@ -1801,6 +1821,12 @@ function initResults() {
   $("#grid-body").addEventListener("keydown", (e) => {
     const tr = e.target.closest("tr[data-id]");
     if (!tr) return;
+    if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      toggleStar(+tr.dataset.id);
+      return;
+    }
+    if (e.target.closest("button")) return;     // Enter / Space on the star presses the star
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openLead(+tr.dataset.id); }
     if (e.key === "ArrowDown" && tr.nextElementSibling) { tr.nextElementSibling.focus(); e.preventDefault(); }
     if (e.key === "ArrowUp" && tr.previousElementSibling) { tr.previousElementSibling.focus(); e.preventDefault(); }
@@ -1904,6 +1930,7 @@ function renderFacetControls() {
   src.value = rget("source");
   $("#r-q").value = document.activeElement === $("#r-q") ? $("#r-q").value : rget("q");
   $("#r-phone").checked = rget("has_phone") === "1";
+  $("#r-fav").checked = rget("favorite") === "1";
   $("#pg-size").value = rget("per_page", "50");
   renderStatusChips();
 }
@@ -1993,7 +2020,7 @@ function skeletonRows(n) {
   for (let i = 0; i < n; i++) {
     body.append(h("tr", { class: "loading-row", "aria-hidden": "true" },
       ...visibleColumns().map((c, j) => h("td", { style: "padding:14px" },
-        h("div", { class: "skel", style: `width:${[70, 55, 80, 50, 45, 40, 40, 35][j]}%` })))));
+        h("div", { class: "skel", style: `width:${[30, 70, 55, 80, 50, 45, 40, 40, 35][j]}%` })))));
   }
 }
 
@@ -2037,9 +2064,13 @@ function renderSortHeaders() {
 function cell(row, key) {
   const v = row[key];
   switch (key) {
+    case "favorite":
+      return h("td", { class: "col-favorite" }, starButton(row));
     case "name":
       return h("td", { class: "col-name" },
-        h("div", { class: "name", title: row.name || "" }, row.name || "Unnamed"),
+        h("div", { class: "name-row" },
+          h("div", { class: "name", title: row.name || "" }, row.name || "Unnamed"),
+          noteIndicator(row)),
         row.category && row.category !== nicheName(row.niche) ? h("div", { class: "cat", title: row.category }, row.category) : null);
     case "phone":
       return h("td", { class: "phone col-phone" }, fmtPhone(v) || h("span", { class: "dim" }, "—"));
@@ -2067,7 +2098,7 @@ function renderGrid(page, per, pages) {
   empty.hidden = results.rows.length !== 0;
   for (const r of results.rows) {
     const tr = h("tr", { tabindex: "0", dataset: { id: r.id }, class: r.id === results.activeId ? "active" : null,
-                         onclick: () => openLead(r.id) },
+                         onclick: () => openLead(r) },
       ...cols.map((c) => cell(r, c.key)));
     body.append(tr);
   }
@@ -2122,36 +2153,140 @@ pages.results = {
   },
 };
 
+// ---------------------------------------------------------------- favorites (star)
+
+const favs = { q: "", sort: "starred", rows: [], total: 0, seq: 0, error: null };
+
+/** Every lead object we may be holding: the grid page, the favorites page, the open drawer. */
+function findLead(id) {
+  return results.rows.find((r) => r.id === id) || favs.rows.find((r) => r.id === id)
+    || (drawer.lead && drawer.lead.id === id ? drawer.lead : null);
+}
+
+/** Copy fresh server data into every copy of that lead we hold. */
+function mergeLead(fresh) {
+  for (const list of [results.rows, favs.rows]) {
+    const r = list.find((x) => x.id === fresh.id);
+    if (r && r !== fresh) Object.assign(r, fresh);
+  }
+  if (drawer.lead && drawer.lead.id === fresh.id && drawer.lead !== fresh) Object.assign(drawer.lead, fresh);
+}
+
+function paintStar(btn, on) {
+  btn.setAttribute("aria-pressed", on ? "true" : "false");
+  btn.setAttribute("aria-label", on ? "Remove from favorites" : "Add to favorites");
+  btn.title = on ? "Remove from favorites (F)" : "Add to favorites (F)";
+}
+
+function paintStars(id, on) {
+  for (const b of $$(`.star-btn[data-lead="${id}"]`)) paintStar(b, on);
+}
+
+/** The star toggle. Same look and behaviour in the grid, favorites list and drawer. */
+function starButton(lead) {
+  const b = h("button", { type: "button", class: "star-btn", dataset: { lead: lead.id } }, icon("star"));
+  paintStar(b, !!lead.favorite);
+  b.addEventListener("click", (e) => { e.stopPropagation(); toggleStar(lead.id); });
+  return b;
+}
+
+function toggleStar(id) {
+  const l = findLead(id);
+  return setStar(id, !(l && l.favorite));
+}
+
+const starChain = new Map();     // one request at a time per lead, so quick toggles stay in order
+
+/** Optimistic: the UI changes at once; a failure puts it back and says why. */
+function setStar(id, on, { undoing = false } = {}) {
+  mergeLead({ id, favorite: on, favorited_at: on ? new Date().toISOString() : null });
+  paintStars(id, on);
+  if (!on && currentRoute === "favorites") {
+    favs.rows = favs.rows.filter((r) => r.id !== id);
+    favs.total = favs.rows.length;
+    renderFavorites();
+  }
+  const run = (starChain.get(id) || Promise.resolve()).then(async () => {
+    try {
+      mergeLead((await api("PUT", `/api/leads/${id}/favorite`, { favorite: on })).lead);
+    } catch (e) {
+      mergeLead({ id, favorite: !on });
+      paintStars(id, !on);
+      if (currentRoute === "favorites") loadFavorites(true);
+      toast(e.message, "err", 6000);
+      return;
+    }
+    refreshStats();
+    if (currentRoute === "favorites" && on) loadFavorites(true);     // the row comes back
+    toast(on ? "Added to favorites" : "Removed from favorites", "ok", undoing ? 3800 : 8000,
+      undoing ? null : { label: "Undo", fn: () => setStar(id, !on, { undoing: true }) });
+  });
+  starChain.set(id, run);
+  return run;
+}
+
+function noteIndicator(l) {
+  if (!(l.note_count > 0)) return null;
+  const label = plural(l.note_count, "note");
+  return h("span", { class: "note-ind", title: label, "aria-label": label },
+    icon("note"), h("span", null, fmtInt(l.note_count)));
+}
+
 // ---------------------------------------------------------------- drawer
 
-const drawer = { lead: null, lastFocus: null, dirty: false };
+const MAX_NOTE = 20000;
+const NOTE_COUNTER_FROM = 18000;      // the character counter only shows near the limit
+const drawer = { lead: null, lastFocus: null, notes: null, notesError: null, editing: null, seq: 0 };
 
-function openLead(id) {
-  const lead = results.rows.find((r) => r.id === id);
-  if (!lead) return;
+/** Open a lead given its object, or its id (fetched when no list has it). */
+async function openLead(ref) {
+  let lead = typeof ref === "object" ? ref : findLead(ref);
+  if (!lead) {
+    try { const out = await api("GET", `/api/leads/${ref}`); lead = out.lead || out; }
+    catch (e) { toast(e.message, "err", 6000); return; }
+  }
+  const id = lead.id;
   results.activeId = id;
   for (const tr of $$("#grid-body tr")) tr.classList.toggle("active", +tr.dataset.id === id);
+  for (const li of $$("#fav-list .fav")) li.classList.toggle("active", +li.dataset.id === id);
   drawer.lead = lead;
   drawer.lastFocus = document.activeElement;
-  drawer.dirty = false;
+  drawer.notes = null;
+  drawer.notesError = null;
+  drawer.editing = null;
   renderDrawer(lead);
   const d = $("#drawer");
   d.classList.add("open");
   d.setAttribute("aria-hidden", "false");
   $("#backdrop").classList.add("open");
   setTimeout(() => $("#drawer-close").focus(), 30);
+  loadNotes();
+}
+
+/** Unsaved work in the drawer: text in "Add a note", or a changed edit. */
+function drawerDirty() {
+  const add = $("#d-note-new");
+  if (add && add.value.trim()) return true;
+  const e = drawer.editing;
+  if (e) {
+    const n = (drawer.notes || []).find((x) => x.id === e.id);
+    if (n && e.text !== n.body) return true;
+  }
+  return false;
 }
 
 function closeDrawer() {
   const d = $("#drawer");
   if (!d.classList.contains("open")) return false;
-  if (drawer.dirty && !confirm("Discard your unsaved changes to this lead?")) return true;
+  if (drawerDirty() && !confirm("Discard the note you haven't added?")) return true;
   d.classList.remove("open");
   d.setAttribute("aria-hidden", "true");
   $("#backdrop").classList.remove("open");
   results.activeId = null;
-  for (const tr of $$("#grid-body tr.active")) tr.classList.remove("active");
+  for (const el of $$("#grid-body tr.active, #fav-list .fav.active")) el.classList.remove("active");
   drawer.lead = null;
+  drawer.seq++;
+  drawer.editing = null;
   if (drawer.lastFocus && document.contains(drawer.lastFocus)) drawer.lastFocus.focus();
   return true;
 }
@@ -2171,15 +2306,23 @@ function safeUrl(u) {
   } catch (e) { return null; }
 }
 
-function renderDrawer(l) {
+function renderDrawerHead(l) {
   $("#drawer-title").textContent = l.name || "Unnamed business";
   const meta = $("#drawer-meta");
-  meta.replaceChildren(statusBadge(l.status),
+  meta.replaceChildren(...[statusBadge(l.status),
     h("span", { class: "tag" }, l.source === "osm" ? "OpenStreetMap" : "Google"),
-    l.category ? h("span", { class: "tag" }, l.category) : null);
+    l.category ? h("span", { class: "tag" }, l.category) : null].filter(Boolean));
+  const star = $("#drawer-star");
+  star.dataset.lead = l.id;
+  paintStar(star, !!l.favorite);
+}
+
+function renderDrawer(l) {
+  renderDrawerHead(l);
 
   const body = $("#drawer-body");
   body.replaceChildren();
+  body.scrollTop = 0;
 
   if (l.unverified ?? (l.source === "osm" && !l.website && ["qualified", "new"].includes(l.status))) {
     body.append(h("div", { class: "note" }, icon("warn"),
@@ -2197,6 +2340,39 @@ function renderDrawer(l) {
     icon("phone"), h("span", null, fmtPhone(l.phone)), h("span", { class: "sub" }, "call")));
   body.append(h("div", { class: "dsec" }, h("h3", null, "Links"), links));
 
+  const statusSel = h("select", { class: "select", id: "d-status" },
+    ...STATUSES.map((s) => h("option", { value: s }, STATUS_LABEL[s])));
+  statusSel.value = l.status;
+  statusSel.addEventListener("change", () => changeStatus(statusSel, l));
+  body.append(h("div", { class: "dsec" },
+    h("h3", null, "Status"),
+    h("div", { class: "field" }, h("label", { class: "sr-only", for: "d-status" }, "Status"), statusSel)));
+
+  const ta = h("textarea", { class: "input", id: "d-note-new", rows: "3", maxlength: MAX_NOTE,
+                             placeholder: "Who you spoke to, what they said, next step…" });
+  const add = h("button", { type: "button", class: "btn btn-primary btn-sm", id: "d-note-add", disabled: true,
+                            onclick: addNote }, "Add note");
+  const counter = h("span", { class: "counter", id: "d-note-count", hidden: true, "aria-live": "polite" });
+  const sync = () => {
+    add.disabled = !ta.value.trim();
+    const n = ta.value.length;
+    counter.hidden = n < NOTE_COUNTER_FROM;
+    counter.textContent = `${fmtInt(n)} / ${fmtInt(MAX_NOTE)}`;
+    counter.classList.toggle("full", n >= MAX_NOTE);
+  };
+  ta.addEventListener("input", sync);
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); addNote(); }
+  });
+  body.append(h("div", { class: "dsec" },
+    h("h3", null, "Notes"),
+    h("div", { class: "composer" },
+      h("label", { for: "d-note-new" }, "Add a note"), ta,
+      h("div", { class: "composer-row" },
+        h("span", { class: "hint" }, h("kbd", null, "Ctrl"), " ", h("kbd", null, "Enter"), " to add"),
+        counter, add)),
+    h("div", { class: "notes", id: "d-notes-list" })));
+
   const kv = h("dl", { class: "kv" });
   const row = (k, v) => { if (v !== null && v !== undefined && v !== "") kv.append(h("dt", null, k), h("dd", null, v)); };
   row("Address", l.address);
@@ -2208,52 +2384,223 @@ function renderDrawer(l) {
   row("Why this status", l.status_reason);
   row("Added", l.created_at ? new Date(l.created_at).toLocaleString() : "");
   body.append(h("div", { class: "dsec" }, h("h3", null, "Details"), kv));
-
-  const statusSel = h("select", { class: "select", id: "d-status" },
-    ...STATUSES.map((s) => h("option", { value: s }, STATUS_LABEL[s])));
-  statusSel.value = l.status;
-  const notes = h("textarea", { class: "input", id: "d-notes", rows: "5",
-                                placeholder: "Who you spoke to, what they said, next step…" });
-  notes.value = l.notes || "";
-  const mark = () => { drawer.dirty = statusSel.value !== l.status || notes.value !== (l.notes || ""); };
-  statusSel.addEventListener("change", mark);
-  notes.addEventListener("input", mark);
-  body.append(h("div", { class: "dsec" },
-    h("h3", null, "Your notes"),
-    h("div", { class: "field" }, h("label", { for: "d-status" }, "Status"), statusSel),
-    h("div", { class: "field", style: "margin-top:12px" }, h("label", { for: "d-notes" }, "Notes"), notes)));
+  renderNotes();
 }
 
-async function saveDrawer() {
-  const l = drawer.lead;
-  if (!l) return;
-  const status = $("#d-status").value, notes = $("#d-notes").value;
-  const btn = $("#drawer-save");
-  btn.disabled = true;
+/** Update everything that shows this lead after a change made in the drawer. */
+function afterLeadChange(fresh) {
+  if (!fresh) return;
+  mergeLead(fresh);
+  const l = findLead(fresh.id) || fresh;
+  const tr = $(`#grid-body tr[data-id="${fresh.id}"]`);
+  if (tr) tr.replaceChildren(...visibleColumns().map((c) => cell(l, c.key)));
+  if (drawer.lead && drawer.lead.id === fresh.id) {
+    renderDrawerHead(drawer.lead);
+    const sel = $("#d-status");
+    if (sel) sel.value = drawer.lead.status;
+  }
+  refreshStats();
+  if (currentRoute === "favorites") loadFavorites(true);
+  else if (currentRoute === "results") loadFacets();
+}
+
+async function changeStatus(sel, l) {
+  const prev = l.status, next = sel.value;
+  if (next === prev) return;
+  sel.disabled = true;
+  let out;
   try {
-    const updated = await api("PATCH", `/api/leads/${l.id}`, { status, notes });
-    const fresh = updated.lead || updated;
-    Object.assign(l, fresh);
-    drawer.dirty = false;
-    toast("Lead saved", "ok");
-    renderDrawer(l);
-    const tr = $(`#grid-body tr[data-id="${CSS.escape(String(l.id))}"]`);
-    if (tr) tr.replaceChildren(...visibleColumns().map((c) => cell(l, c.key)));
-    loadFacets();
+    out = await api("PATCH", `/api/leads/${l.id}`, { status: next });
   } catch (e) {
+    sel.value = prev;
     toast(e.message, "err", 6000);
+    return;
   } finally {
-    btn.disabled = false;
+    sel.disabled = false;
+  }
+  afterLeadChange(out.lead);
+  toast(`Status set to ${STATUS_LABEL[next] || next}`, "ok", 9000, {
+    label: "Undo", fn: async () => {
+      try {
+        afterLeadChange((await api("PATCH", `/api/leads/${l.id}`, { status: prev })).lead);
+        toast(`Status set back to ${STATUS_LABEL[prev] || prev}`, "ok");
+      } catch (e) { toast(e.message, "err", 6000); }
+    },
+  });
+}
+
+// ---- notes log
+
+async function loadNotes() {
+  const my = ++drawer.seq;
+  const id = drawer.lead && drawer.lead.id;
+  drawer.notes = null;
+  drawer.notesError = null;
+  renderNotes();
+  try {
+    const out = await api("GET", `/api/leads/${id}/notes`);
+    if (my !== drawer.seq) return;
+    drawer.notes = out.notes || [];
+  } catch (e) {
+    if (my !== drawer.seq) return;
+    drawer.notesError = e.message;
+  }
+  renderNotes();
+}
+
+function renderNotes() {
+  const box = $("#d-notes-list");
+  if (!box) return;
+  if (drawer.notesError) {
+    box.replaceChildren(h("div", { class: "notes-msg" }, `Couldn't load notes: ${drawer.notesError} `,
+      h("button", { type: "button", class: "btn btn-sm", onclick: loadNotes }, icon("refresh"), "Try again")));
+  } else if (drawer.notes === null) {
+    box.replaceChildren(h("div", { class: "notes-loading", role: "status", "aria-label": "Loading notes" },
+      h("div", { class: "skel", style: "width:40%" }), h("div", { class: "skel", style: "width:90%;margin-top:8px" }),
+      h("div", { class: "skel", style: "width:70%;margin-top:6px" })));
+  } else if (!drawer.notes.length) {
+    box.replaceChildren(h("p", { class: "notes-msg" }, "No notes yet."));
+  } else {
+    box.replaceChildren(...drawer.notes.map(noteItem));
   }
 }
 
+function noteItem(n) {
+  const when = h("time", { datetime: n.created_at, title: new Date(n.created_at).toLocaleString() }, relTime(n.created_at));
+  const edited = n.updated_at && n.updated_at !== n.created_at;
+  const ed = drawer.editing && drawer.editing.id === n.id ? drawer.editing : null;
+  const head = h("div", { class: "note-head" }, when, edited ? h("span", { class: "dim" }, "edited") : null);
+  if (!ed) {
+    head.append(h("span", { class: "note-actions" },
+      h("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => startEdit(n) }, "Edit"),
+      h("button", { type: "button", class: "btn btn-ghost btn-sm danger", onclick: () => deleteNote(n) }, "Delete")));
+    return h("div", { class: "note-item", dataset: { id: n.id } }, head, h("div", { class: "note-body" }, n.body));
+  }
+  const ta = h("textarea", { class: "input", rows: "4", maxlength: MAX_NOTE, "aria-label": "Edit note" });
+  ta.value = ed.text;
+  const save = h("button", { type: "button", class: "btn btn-primary btn-sm", onclick: () => saveEdit(n) }, "Save");
+  const sync = () => { save.disabled = !ta.value.trim(); };
+  sync();
+  ta.addEventListener("input", () => { ed.text = ta.value; sync(); });
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelEdit(); }
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); saveEdit(n); }
+  });
+  return h("div", { class: "note-item editing", dataset: { id: n.id } }, head,
+    ta,
+    h("div", { class: "note-edit-row" },
+      h("span", { class: "hint" }, "Esc to cancel · ", h("kbd", null, "Ctrl"), " ", h("kbd", null, "Enter"), " to save"),
+      h("button", { type: "button", class: "btn btn-sm", onclick: cancelEdit }, "Cancel"), save));
+}
+
+function startEdit(n) {
+  const cur = drawer.editing;
+  if (cur && cur.id !== n.id) {
+    const old = (drawer.notes || []).find((x) => x.id === cur.id);
+    if (old && old.body !== cur.text && !confirm("Discard the changes to the other note?")) return;
+  }
+  drawer.editing = { id: n.id, text: n.body };
+  renderNotes();
+  const ta = $("#d-notes-list .note-item.editing textarea");
+  if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+}
+
+function cancelEdit() {
+  const id = drawer.editing && drawer.editing.id;
+  drawer.editing = null;
+  renderNotes();
+  const btn = $(`#d-notes-list .note-item[data-id="${id}"] .note-actions button`);
+  if (btn) btn.focus();
+}
+
+async function addNote() {
+  const l = drawer.lead, ta = $("#d-note-new"), btn = $("#d-note-add");
+  if (!l || !ta || !ta.value.trim()) return;
+  btn.disabled = true;
+  let out;
+  try {
+    out = await api("POST", `/api/leads/${l.id}/notes`, { body: ta.value });
+  } catch (e) {
+    btn.disabled = !ta.value.trim();
+    toast(e.message, "err", 6000);
+    return;
+  }
+  afterLeadChange(out.lead);
+  if (drawer.lead && drawer.lead.id === l.id) {
+    if (drawer.notes) drawer.notes.unshift(out.note);
+    ta.value = "";
+    ta.dispatchEvent(new Event("input"));
+    renderNotes();
+    ta.focus();
+  }
+  toast("Note added", "ok");
+}
+
+async function saveEdit(n) {
+  const ed = drawer.editing;
+  if (!ed || ed.id !== n.id || !ed.text.trim()) return;
+  if (ed.text === n.body) { cancelEdit(); return; }
+  let out;
+  try {
+    out = await api("PATCH", `/api/notes/${n.id}`, { body: ed.text });
+  } catch (e) {
+    toast(e.message, "err", 6000);
+    return;
+  }
+  const i = (drawer.notes || []).findIndex((x) => x.id === n.id);
+  if (i >= 0) drawer.notes[i] = out.note;
+  drawer.editing = null;
+  renderNotes();
+  afterLeadChange(out.lead);
+  toast("Note saved", "ok");
+}
+
+async function deleteNote(n) {
+  let out;
+  try {
+    out = await api("DELETE", `/api/notes/${n.id}`);
+  } catch (e) {
+    toast(e.message, "err", 6000);
+    return;
+  }
+  if (drawer.notes) drawer.notes = drawer.notes.filter((x) => x.id !== n.id);
+  if (drawer.editing && drawer.editing.id === n.id) drawer.editing = null;
+  renderNotes();
+  afterLeadChange(out.lead);
+  toast("Note deleted", "ok", 9000, { label: "Undo", fn: () => restoreNote(n) });
+}
+
+async function restoreNote(n) {
+  let out;
+  try {
+    out = await api("POST", `/api/notes/${n.id}/restore`, {});
+  } catch (e) {
+    toast(e.message, "err", 6000);
+    return;
+  }
+  if (drawer.lead && drawer.lead.id === out.note.lead_id && drawer.notes
+      && !drawer.notes.some((x) => x.id === out.note.id)) {
+    drawer.notes.push(out.note);
+    drawer.notes.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : b.id - a.id));
+    renderNotes();
+  }
+  afterLeadChange(out.lead);
+  toast("Note restored", "ok");
+}
+
 function initDrawer() {
+  $("#drawer-star").append(icon("star"));
+  $("#drawer-star").addEventListener("click", () => { if (drawer.lead) toggleStar(drawer.lead.id); });
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#drawer-cancel").addEventListener("click", closeDrawer);
   $("#backdrop").addEventListener("click", closeDrawer);
-  $("#drawer-save").addEventListener("click", saveDrawer);
   $("#drawer").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveDrawer(); }
+    if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey
+        && !isTyping(e.target) && drawer.lead) {
+      e.preventDefault();
+      toggleStar(drawer.lead.id);
+      return;
+    }
     if (e.key === "Tab") {   // keep focus inside the dialog
       const f = $$("a[href], button:not(:disabled), select, textarea, input", $("#drawer"));
       if (!f.length) return;
@@ -2262,6 +2609,123 @@ function initDrawer() {
     }
   });
 }
+
+// ================================================================= FAVORITES
+
+const FAV_SORTS = { starred: ["favorited_at", "desc"], notes: ["last_note", "desc"], name: ["name", "asc"] };
+
+function firstLine(text) {
+  return String(text || "").split("\n").map((x) => x.trim()).find(Boolean) || "";
+}
+
+function favRow(l) {
+  const where = [nicheName(l.niche), l.city].filter(Boolean).join(" · ");
+  const note = l.note_count > 0
+    ? h("span", { class: "fav-note" }, icon("note"),
+        h("span", { class: "fav-note-meta" }, `${plural(l.note_count, "note")} · ${relTime(l.last_note_at)}`),
+        h("span", { class: "fav-note-text" }, firstLine(l.notes)))
+    : h("span", { class: "fav-note none" }, "No notes yet");
+  return h("li", {
+    class: `fav${drawer.lead && drawer.lead.id === l.id ? " active" : ""}`, dataset: { id: l.id },
+    onclick: (e) => { if (!e.target.closest("a, .star-btn")) openLead(l); },
+  },
+    starButton(l),
+    h("button", { type: "button", class: "fav-open" },
+      h("span", { class: "fav-name" }, l.name || "Unnamed"),
+      h("span", { class: "fav-where" }, where || "\u00a0"),
+      note),
+    h("div", { class: "fav-side" },
+      statusBadge(l.status),
+      l.phone ? h("a", { class: "fav-phone", href: `tel:${String(l.phone).replace(/[^\d+]/g, "")}` }, fmtPhone(l.phone)) : null));
+}
+
+function renderFavorites() {
+  const list = $("#fav-list"), empty = $("#fav-empty");
+  const shown = favs.rows.length;
+  list.replaceChildren(...favs.rows.map(favRow));
+  list.hidden = !shown;
+  empty.hidden = !!shown;
+  $("#fav-card").setAttribute("aria-busy", "false");
+  const all = app.stats ? app.stats.favorites : favs.total;
+  const sub = $("#fav-sub");
+  if (favs.q && all !== undefined && all !== shown) {
+    sub.textContent = `${fmtInt(shown)} of ${plural(all, "starred lead")} match. Click one to see its notes.`;
+  } else {
+    sub.textContent = `${plural(favs.total, "starred lead")}. Click one to see its notes.`;
+  }
+  if (shown) return;
+  empty.replaceChildren(favs.q
+    ? h("div", { class: "empty" },
+        h("div", { class: "empty-icon" }, icon("search")),
+        h("h2", null, "No favorites match"),
+        h("p", null, "Try a different name, phone number or word from your notes."),
+        h("button", { class: "btn", type: "button", onclick: () => { $("#fav-q").value = ""; favs.q = ""; loadFavorites(); } }, "Clear search"))
+    : h("div", { class: "empty" },
+        h("div", { class: "empty-icon" }, icon("star")),
+        h("h2", null, "No favorites yet"),
+        h("p", null, "Star a lead on the Results page to keep it here."),
+        h("a", { class: "btn btn-primary", href: "#/results" }, "Go to Results")));
+}
+
+async function loadFavorites(quiet = false) {
+  const my = ++favs.seq;
+  const list = $("#fav-list"), empty = $("#fav-empty");
+  if (!quiet || !favs.rows.length) {
+    $("#fav-card").setAttribute("aria-busy", "true");
+    if (!favs.rows.length) {
+      empty.hidden = true;
+      list.hidden = false;
+      list.replaceChildren(...[0, 1, 2].map(() => h("li", { class: "fav loading", "aria-hidden": "true" },
+        h("div", { class: "skel", style: "width:24px;height:24px" }),
+        h("div", { style: "flex:1" }, h("div", { class: "skel", style: "width:35%" }), h("div", { class: "skel", style: "width:55%;margin-top:8px" })))));
+    }
+  }
+  const [sort, dir] = FAV_SORTS[favs.sort] || FAV_SORTS.starred;
+  const f = new URLSearchParams({ favorite: "1", sort, dir, per_page: "500" });
+  if (favs.q) f.set("q", favs.q);
+  let data;
+  try {
+    data = await api("GET", `/api/leads?${f}`);
+  } catch (e) {
+    if (my !== favs.seq) return;
+    favs.rows = [];
+    list.hidden = true;
+    empty.hidden = false;
+    $("#fav-card").setAttribute("aria-busy", "false");
+    empty.replaceChildren(h("div", { class: "empty" },
+      h("div", { class: "empty-icon" }, icon("alert")),
+      h("h2", null, "Couldn't load favorites"),
+      h("p", null, e.message),
+      h("button", { class: "btn", type: "button", onclick: () => loadFavorites() }, icon("refresh"), "Try again")));
+    return;
+  }
+  if (my !== favs.seq) return;
+  favs.rows = data.rows || [];
+  favs.total = data.total || 0;
+  renderFavorites();
+}
+
+function initFavorites() {
+  const debounced = debounce((v) => { favs.q = v.trim(); loadFavorites(true); }, 250);
+  $("#fav-q").addEventListener("input", (e) => debounced(e.target.value));
+  $("#fav-sort").addEventListener("change", (e) => { favs.sort = e.target.value; loadFavorites(true); });
+  $("#fav-list").addEventListener("keydown", (e) => {
+    const li = e.target.closest(".fav[data-id]");
+    if (li && (e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey && !isTyping(e.target)) {
+      e.preventDefault();
+      toggleStar(+li.dataset.id);
+    }
+  });
+}
+
+pages.favorites = {
+  show(params, changed) {
+    $("#fav-q").value = favs.q;
+    $("#fav-sort").value = favs.sort;
+    refreshStats().then(() => { if (favs.rows.length || favs.total === 0) renderFavorites(); });
+    loadFavorites(!changed || favs.rows.length > 0);
+  },
+};
 
 // ================================================================= HISTORY
 
@@ -2469,6 +2933,7 @@ async function boot() {
   initSearch();
   initResults();
   initDrawer();
+  initFavorites();
   window.addEventListener("hashchange", onRoute);
   heartbeat();
   await refreshStats();

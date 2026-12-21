@@ -34,7 +34,7 @@ from autosite import counties as counties_mod
 from autosite import db, export, nlq, presets, service
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-FILTER_KEYS = ("status", "niche", "city", "source", "website", "has_phone", "q", "run_id")
+FILTER_KEYS = ("status", "niche", "city", "source", "website", "has_phone", "q", "run_id", "favorite")
 MAX_BODY = 1 << 20
 MAX_LOG_LINES = 500
 KEEP_LOGS_FOR_RUNS = 30
@@ -492,6 +492,28 @@ class Handler(BaseHTTPRequestHandler):
             if method != "POST":
                 raise HTTPError(405, "Method not allowed.")
             return self._cancel(int(m.group(1)))
+        m = re.fullmatch(r"leads/(\d+)/(favorite|notes)", route)
+        if m:
+            lead_id = int(m.group(1))
+            if m.group(2) == "favorite" and method == "PUT":
+                return self._set_favorite(lead_id)
+            if m.group(2) == "notes" and method == "GET":
+                return self._list_notes(lead_id)
+            if m.group(2) == "notes" and method == "POST":
+                return self._add_note(lead_id)
+            raise HTTPError(405, "Method not allowed.")
+        m = re.fullmatch(r"notes/(\d+)(?:/(restore))?", route)
+        if m:
+            note_id = int(m.group(1))
+            if m.group(2) == "restore":
+                if method != "POST":
+                    raise HTTPError(405, "Method not allowed.")
+                return self._note_change(note_id, db.restore_note)
+            if method == "PATCH":
+                return self._edit_note(note_id)
+            if method == "DELETE":
+                return self._note_change(note_id, db.delete_note)
+            raise HTTPError(405, "Method not allowed.")
         m = re.fullmatch(r"regions/(\d+)", route)
         if m:
             if method == "PUT":
@@ -716,6 +738,64 @@ class Handler(BaseHTTPRequestHandler):
         if lead is None:
             raise HTTPError(404, "No such lead.")
         self._json({"lead": lead})
+
+    def _set_favorite(self, lead_id: int) -> None:
+        value = self._body().get("favorite")
+        if not isinstance(value, bool):
+            raise HTTPError(400, "Send favorite as true or false.")
+        lead = self._with_conn(lambda c: db.set_favorite(c, lead_id, value))
+        if lead is None:
+            raise HTTPError(404, "No such lead.")
+        self._json({"lead": lead})
+
+    def _list_notes(self, lead_id: int) -> None:
+        def do(c):
+            return None if db.get_lead(c, lead_id) is None else db.list_notes(c, lead_id)
+        notes = self._with_conn(do)
+        if notes is None:
+            raise HTTPError(404, "No such lead.")
+        self._json({"notes": notes})
+
+    @staticmethod
+    def _note_body(body: dict) -> str:
+        text = body.get("body")
+        if not isinstance(text, str):
+            raise HTTPError(400, "Send the note as text in \"body\".")
+        return text
+
+    def _note_reply(self, c, note: dict | None, status: int = 200) -> None:
+        if note is None:
+            raise HTTPError(404, "No such note.")
+        self._json({"note": note, "lead": db.get_lead(c, note["lead_id"])}, status)
+
+    def _add_note(self, lead_id: int) -> None:
+        text = self._note_body(self._body())
+
+        def do(c):
+            try:
+                note = db.add_note(c, lead_id, text)
+            except ValueError as e:
+                raise HTTPError(400, str(e)) from None
+            if note is None:
+                raise HTTPError(404, "No such lead.")
+            self._note_reply(c, note, 201)
+        self._with_conn(do)
+
+    def _edit_note(self, note_id: int) -> None:
+        text = self._note_body(self._body())
+
+        def do(c):
+            try:
+                note = db.update_note(c, note_id, text)
+            except ValueError as e:
+                raise HTTPError(400, str(e)) from None
+            self._note_reply(c, note)
+        self._with_conn(do)
+
+    def _note_change(self, note_id: int, fn) -> None:
+        if fn is db.restore_note:
+            self._body()        # POST: JSON content type required, like cancel
+        self._with_conn(lambda c: self._note_reply(c, fn(c, note_id)))
 
     def _cancel(self, run_id: int) -> None:
         self._body()

@@ -98,12 +98,12 @@ def test_xlsx_cells_header_freeze_filter_links():
     assert c["H2"] == "badchar"           # control char stripped
     assert c["A3"] == '=HYPERLINK("x")'   # stays text, never a formula
     assert sheet.find(".//m:f", NS) is None
-    assert sheet.find("m:autoFilter", NS).get("ref") == "A1:P3"
-    assert sheet.find("m:dimension", NS).get("ref") == "A1:P3"
+    assert sheet.find("m:autoFilter", NS).get("ref") == "A1:Q3"
+    assert sheet.find("m:dimension", NS).get("ref") == "A1:Q3"
     pane = sheet.find("m:sheetViews/m:sheetView/m:pane", NS)
     assert pane.get("state") == "frozen" and pane.get("ySplit") == "1"
     assert all(x.get("s") == "1" for x in sheet.iterfind(".//m:row[@r='1']/m:c", NS))
-    assert len(list(sheet.iterfind("m:cols/m:col", NS))) == 16
+    assert len(list(sheet.iterfind("m:cols/m:col", NS))) == 17
     # Child order Excel requires.
     order = [el.tag.split("}")[1] for el in sheet]
     assert order == ["dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData",
@@ -118,7 +118,7 @@ def test_xlsx_cells_header_freeze_filter_links():
     wb = parts["xl/workbook.xml"]
     name = wb.find("m:sheets/m:sheet", NS).get("name")
     assert name == "Chicago  restaurants" and len(name) <= 31
-    assert wb.find("m:definedNames/m:definedName", NS).text == "'Chicago  restaurants'!$A$1:$P$3"
+    assert wb.find("m:definedNames/m:definedName", NS).text == "'Chicago  restaurants'!$A$1:$Q$3"
 
 
 def test_xlsx_empty_and_custom_columns():
@@ -140,7 +140,7 @@ def test_helpers():
 def test_headers_order_and_labels():
     assert [h for _, h in export.EXPORT_COLUMNS] == [
         "Name", "Phone", "Address", "City", "Business type", "Status", "Verified?", "Notes",
-        "Google Maps", "Website", "Why", "Source", "Rating", "Reviews", "Added", "Lead #"]
+        "Google Maps", "Website", "Why", "Source", "Rating", "Reviews", "Added", "Lead #", "Favorite"]
     labels = {s: export._cell_value("status", {"status": s}) for s in
               ("new", "qualified", "has_website", "disqualified", "contacted", "won", "lost",
                "opted_out", "site_built")}
@@ -183,3 +183,16 @@ def test_hyperlink_target_is_percent_encoded_and_capped(monkeypatch):
     assert len(list(sheet.iterfind("m:hyperlinks/m:hyperlink", NS))) == 2
     c = cells(sheet)
     assert c["I2"] == "Open in Maps" and c["I4"] == "https://m.example/2"  # plain text past cap
+
+
+def test_export_notes_log_and_favorite_column():
+    rows = [{"name": "A", "favorite": True, "notes": "two",
+             "notes_log": "2020-05-06 one\n2021-07-08 two"},
+            {"name": "B", "favorite": False, "notes": "plain"}]
+    text = export.csv_bytes(rows).decode("utf-8-sig")
+    lines = list(__import__("csv").reader(io.StringIO(text)))
+    head = lines[0]
+    notes_i, fav_i = head.index("Notes"), head.index("Favorite")
+    assert lines[1][notes_i] == "2020-05-06 one\n2021-07-08 two"
+    assert lines[1][fav_i] == "Yes" and lines[2][fav_i] == ""
+    assert lines[2][notes_i] == "plain"      # rows without a log fall back to notes
