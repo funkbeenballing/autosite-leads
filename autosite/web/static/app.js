@@ -34,6 +34,9 @@ const ICONS = {
   download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
   refresh: '<path d="M20 11a8 8 0 0 0-14.9-4M4 4v4h4M4 13a8 8 0 0 0 14.9 4M20 20v-4h-4"/>',
   star: '<path d="m12 3.5 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1-5.4-3-5.4 3 1.1-6.1-4.5-4.3 6.1-.8z"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/>',
+  chevL: '<path d="m15 6-6 6 6 6"/>',
+  chevR: '<path d="m9 6 6 6-6 6"/>',
   note: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.7A8 8 0 1 1 21 12z"/>',
 };
 
@@ -1827,7 +1830,7 @@ function initResults() {
       return;
     }
     if (e.target.closest("button")) return;     // Enter / Space on the star presses the star
-    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openLead(+tr.dataset.id); }
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openLead(+tr.dataset.id, { list: results.rows.map((x) => x.id) }); }
     if (e.key === "ArrowDown" && tr.nextElementSibling) { tr.nextElementSibling.focus(); e.preventDefault(); }
     if (e.key === "ArrowUp" && tr.previousElementSibling) { tr.previousElementSibling.focus(); e.preventDefault(); }
   });
@@ -2098,7 +2101,7 @@ function renderGrid(page, per, pages) {
   empty.hidden = results.rows.length !== 0;
   for (const r of results.rows) {
     const tr = h("tr", { tabindex: "0", dataset: { id: r.id }, class: r.id === results.activeId ? "active" : null,
-                         onclick: () => openLead(r) },
+                         onclick: () => openLead(r, { list: results.rows.map((x) => x.id) }) },
       ...cols.map((c) => cell(r, c.key)));
     body.append(tr);
   }
@@ -2236,21 +2239,24 @@ function noteIndicator(l) {
 
 const MAX_NOTE = 20000;
 const NOTE_COUNTER_FROM = 18000;      // the character counter only shows near the limit
-const drawer = { lead: null, lastFocus: null, notes: null, notesError: null, editing: null, seq: 0 };
+const drawer = { lead: null, lastFocus: null, notes: null, notesError: null, editing: null, seq: 0, list: [] };
 
 /** Open a lead given its object, or its id (fetched when no list has it). */
-async function openLead(ref) {
+async function openLead(ref, opts = {}) {
   let lead = typeof ref === "object" ? ref : findLead(ref);
   if (!lead) {
     try { const out = await api("GET", `/api/leads/${ref}`); lead = out.lead || out; }
     catch (e) { toast(e.message, "err", 6000); return; }
   }
   const id = lead.id;
+  const wasOpen = $("#drawer").classList.contains("open");
+  // The list the drawer was opened from (J / K walk it). Default: the Results grid order.
+  drawer.list = Array.isArray(opts.list) ? opts.list.slice() : results.rows.map((r) => r.id);
   results.activeId = id;
   for (const tr of $$("#grid-body tr")) tr.classList.toggle("active", +tr.dataset.id === id);
   for (const li of $$("#fav-list .fav")) li.classList.toggle("active", +li.dataset.id === id);
   drawer.lead = lead;
-  drawer.lastFocus = document.activeElement;
+  if (!wasOpen) drawer.lastFocus = document.activeElement;
   drawer.notes = null;
   drawer.notesError = null;
   drawer.editing = null;
@@ -2259,8 +2265,31 @@ async function openLead(ref) {
   d.classList.add("open");
   d.setAttribute("aria-hidden", "false");
   $("#backdrop").classList.add("open");
-  setTimeout(() => $("#drawer-close").focus(), 30);
+  if (!wasOpen) setTimeout(() => $("#drawer-close").focus(), 30);
+  else if (!d.contains(document.activeElement) || $("#drawer-body").contains(document.activeElement)) $("#drawer-close").focus();
+  for (const el of $$("#grid-body tr.active, #fav-list .fav.active")) el.scrollIntoView({ block: "nearest" });
   loadNotes();
+}
+
+/** Step to the next (+1) or previous (-1) lead of the list the drawer was opened from. */
+function stepLead(dir) {
+  if (!drawer.lead) return;
+  const i = drawer.list.indexOf(drawer.lead.id), j = i + dir;
+  if (i < 0 || j < 0 || j >= drawer.list.length) return;
+  if (drawerDirty() && !confirm("Discard the note you haven't added?")) return;
+  openLead(drawer.list[j], { list: drawer.list });
+}
+
+function paintDrawerNav() {
+  const i = drawer.lead ? drawer.list.indexOf(drawer.lead.id) : -1, n = drawer.list.length;
+  const pos = $("#drawer-pos");
+  pos.hidden = i < 0;
+  pos.textContent = i < 0 ? "" : `${fmtInt(i + 1)} of ${fmtInt(n)}`;
+  const prev = $("#drawer-prev"), next = $("#drawer-next");
+  prev.disabled = i <= 0;
+  next.disabled = i < 0 || i >= n - 1;
+  prev.title = i > 0 ? "Previous lead (K)" : "This is the first lead in the list";
+  next.title = i >= 0 && i < n - 1 ? "Next lead (J)" : "This is the last lead in the list";
 }
 
 /** Unsaved work in the drawer: text in "Add a note", or a changed edit. */
@@ -2308,13 +2337,109 @@ function safeUrl(u) {
 
 function renderDrawerHead(l) {
   $("#drawer-title").textContent = l.name || "Unnamed business";
+  $("#drawer-sub").textContent = [nicheName(l.niche) || l.category, l.city].filter(Boolean).join(" \u00b7 ");
   const meta = $("#drawer-meta");
-  meta.replaceChildren(...[statusBadge(l.status),
-    h("span", { class: "tag" }, l.source === "osm" ? "OpenStreetMap" : "Google"),
-    l.category ? h("span", { class: "tag" }, l.category) : null].filter(Boolean));
+  meta.replaceChildren(statusBadge(l.status),
+    h("span", { class: "tag" }, l.source === "osm" ? "OpenStreetMap" : "Google"));
   const star = $("#drawer-star");
   star.dataset.lead = l.id;
   paintStar(star, !!l.favorite);
+  paintDrawerNav();
+}
+
+// ---- quick actions
+
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  return new Promise((resolve, reject) => {
+    const ta = h("textarea", { readonly: true, style: "position:fixed;left:-9999px;top:0" });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    ok ? resolve() : reject(new Error("copy blocked"));
+  });
+}
+
+function actionBtn(iconName, label, { href, onclick, disabledWhy, newTab } = {}) {
+  const kids = [icon(iconName), h("span", null, label)];
+  if (disabledWhy) {
+    return h("button", { type: "button", class: "qa-btn", disabled: true, title: disabledWhy }, ...kids);
+  }
+  if (href) return h("a", { class: "qa-btn", href, target: newTab ? "_blank" : null, rel: newTab ? "noopener noreferrer" : null }, ...kids);
+  return h("button", { type: "button", class: "qa-btn", onclick }, ...kids);
+}
+
+function quickActions(l) {
+  const phone = l.phone ? String(l.phone) : "";
+  const noPhone = "No phone number for this lead";
+  const maps = safeUrl(l.maps_url);
+  const q = [l.name, l.city].filter(Boolean).join(" ");
+  return h("div", { class: "qa", role: "group", "aria-label": "Quick actions" },
+    actionBtn("copy", "Copy phone", {
+      disabledWhy: phone ? null : noPhone,
+      onclick: () => copyText(fmtPhone(phone)).then(
+        () => toast("Copied " + fmtPhone(phone), "ok", 2200),
+        () => toast("Couldn't copy. Select the number under Details instead.", "err", 5000)),
+    }),
+    actionBtn("phone", "Call", {
+      disabledWhy: phone ? null : noPhone,
+      href: phone ? `tel:${phone.replace(/[^\d+]/g, "")}` : null,
+    }),
+    actionBtn("search", "Check for a website", {
+      disabledWhy: q ? null : "No business name to search for",
+      href: q ? `https://www.google.com/search?q=${encodeURIComponent(q)}` : null, newTab: true,
+    }),
+    actionBtn("map", "Google Maps", {
+      disabledWhy: maps ? null : "No Google Maps link for this lead",
+      href: maps, newTab: true,
+    }));
+}
+
+// ---- status stepper
+
+const PATH = ["qualified", "site_built", "contacted", "won"];
+const OTHER_STATUSES = STATUSES.filter((s) => !PATH.includes(s));
+
+function paintStepper(l) {
+  const box = $("#d-stepper");
+  if (!box) return;
+  const cur = PATH.indexOf(l.status);
+  $$("[role=radio]", box).forEach((b, i) => {
+    const on = i === cur;
+    b.setAttribute("aria-checked", on ? "true" : "false");
+    b.classList.toggle("on", on);
+    b.classList.toggle("done", cur >= 0 && i < cur);
+    b.tabIndex = on || (cur < 0 && i === 0) ? 0 : -1;
+  });
+  const sel = $("#d-status");
+  sel.value = cur < 0 ? l.status : "";
+  sel.classList.toggle("on", cur < 0);
+}
+
+function statusStepper(l) {
+  const stops = PATH.map((s, i) => h("button", {
+    type: "button", role: "radio", class: "step", dataset: { status: s },
+    onclick: () => changeStatus(s, drawer.lead),
+  }, h("span", { class: "dot" }, icon("check"), h("b", null, String(i + 1))), h("span", { class: "lbl" }, STATUS_LABEL[s])));
+  const track = h("div", { class: "stepper", id: "d-stepper", role: "radiogroup", "aria-labelledby": "d-status-h" }, ...stops);
+  // Arrows move focus; Enter / Space sets the status, so one stray key never changes a lead.
+  track.addEventListener("keydown", (e) => {
+    const i = stops.indexOf(document.activeElement);
+    const k = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (i < 0 || !k) return;
+    e.preventDefault();
+    const n = stops[(i + k + stops.length) % stops.length];
+    for (const b of stops) b.tabIndex = b === n ? 0 : -1;
+    n.focus();
+  });
+  const sel = h("select", { class: "select other", id: "d-status", "aria-label": "Other status" },
+    h("option", { value: "" }, "Other\u2026"),
+    ...OTHER_STATUSES.map((s) => h("option", { value: s }, STATUS_LABEL[s])));
+  sel.addEventListener("change", () => { if (sel.value) changeStatus(sel.value, drawer.lead); });
+  return h("div", { class: "stepwrap" }, track, sel);
 }
 
 function renderDrawer(l) {
@@ -2325,28 +2450,21 @@ function renderDrawer(l) {
   body.scrollTop = 0;
 
   if (l.unverified ?? (l.source === "osm" && !l.website && ["qualified", "new"].includes(l.status))) {
-    body.append(h("div", { class: "note" }, icon("warn"),
-      h("div", null, h("b", null, "Unverified. "), "OpenStreetMap has no website for this business. Check Google Maps before you reach out.")));
+    body.append(h("div", { class: "note compact" }, icon("warn"),
+      h("div", null, h("b", null, "Unverified. "), "OpenStreetMap lists no website. Check before you reach out.")));
   }
 
+  body.append(quickActions(l));
+
   const links = h("div", { class: "links" });
-  const maps = safeUrl(l.maps_url);
-  if (maps) links.append(linkBtn(maps, "map", "Open in Google Maps", "check for a website"));
   const osmUrl = safeUrl(l.osm_url);
   if (osmUrl) links.append(linkBtn(osmUrl, "globe", "View on OpenStreetMap"));
   const site = safeUrl(l.website);
   if (site) links.append(linkBtn(site, "globe", "Website", l.website));
-  if (l.phone) links.append(h("a", { class: "link-btn", href: `tel:${String(l.phone).replace(/[^\d+]/g, "")}` },
-    icon("phone"), h("span", null, fmtPhone(l.phone)), h("span", { class: "sub" }, "call")));
-  body.append(h("div", { class: "dsec" }, h("h3", null, "Links"), links));
+  if (links.children.length) body.append(h("div", { class: "dsec" }, h("h3", null, "Links"), links));
 
-  const statusSel = h("select", { class: "select", id: "d-status" },
-    ...STATUSES.map((s) => h("option", { value: s }, STATUS_LABEL[s])));
-  statusSel.value = l.status;
-  statusSel.addEventListener("change", () => changeStatus(statusSel, l));
-  body.append(h("div", { class: "dsec" },
-    h("h3", null, "Status"),
-    h("div", { class: "field" }, h("label", { class: "sr-only", for: "d-status" }, "Status"), statusSel)));
+  body.append(h("div", { class: "dsec" }, h("h3", { id: "d-status-h" }, "Status"), statusStepper(l)));
+  paintStepper(l);
 
   const ta = h("textarea", { class: "input", id: "d-note-new", rows: "3", maxlength: MAX_NOTE,
                              placeholder: "Who you spoke to, what they said, next step…" });
@@ -2396,30 +2514,35 @@ function afterLeadChange(fresh) {
   if (tr) tr.replaceChildren(...visibleColumns().map((c) => cell(l, c.key)));
   if (drawer.lead && drawer.lead.id === fresh.id) {
     renderDrawerHead(drawer.lead);
-    const sel = $("#d-status");
-    if (sel) sel.value = drawer.lead.status;
+    paintStepper(drawer.lead);
   }
   refreshStats();
   if (currentRoute === "favorites") loadFavorites(true);
   else if (currentRoute === "results") loadFacets();
 }
 
-async function changeStatus(sel, l) {
-  const prev = l.status, next = sel.value;
+let statusBusy = false;
+
+async function changeStatus(next, l) {
+  if (!l || statusBusy) return;
+  const prev = l.status;
   if (next === prev) return;
-  sel.disabled = true;
+  const box = $("#d-stepper");
+  statusBusy = true;
+  if (box) box.setAttribute("aria-busy", "true");
   let out;
   try {
     out = await api("PATCH", `/api/leads/${l.id}`, { status: next });
   } catch (e) {
-    sel.value = prev;
+    paintStepper(l);
     toast(e.message, "err", 6000);
     return;
   } finally {
-    sel.disabled = false;
+    statusBusy = false;
+    if (box) box.removeAttribute("aria-busy");
   }
   afterLeadChange(out.lead);
-  toast(`Status set to ${STATUS_LABEL[next] || next}`, "ok", 9000, {
+  toast(`${l.name || "Lead"}: ${STATUS_LABEL[next] || next}`, "ok", 9000, {
     label: "Undo", fn: async () => {
       try {
         afterLeadChange((await api("PATCH", `/api/leads/${l.id}`, { status: prev })).lead);
@@ -2591,10 +2714,20 @@ async function restoreNote(n) {
 function initDrawer() {
   $("#drawer-star").append(icon("star"));
   $("#drawer-star").addEventListener("click", () => { if (drawer.lead) toggleStar(drawer.lead.id); });
+  $("#drawer-prev").append(icon("chevL"));
+  $("#drawer-next").append(icon("chevR"));
+  $("#drawer-prev").addEventListener("click", () => stepLead(-1));
+  $("#drawer-next").addEventListener("click", () => stepLead(1));
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#drawer-cancel").addEventListener("click", closeDrawer);
   $("#backdrop").addEventListener("click", closeDrawer);
   $("#drawer").addEventListener("keydown", (e) => {
+    if ((e.key === "j" || e.key === "J" || e.key === "k" || e.key === "K") && !e.ctrlKey && !e.metaKey
+        && !e.altKey && !isTyping(e.target) && drawer.lead) {
+      e.preventDefault();
+      stepLead(e.key.toLowerCase() === "j" ? 1 : -1);
+      return;
+    }
     if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey
         && !isTyping(e.target) && drawer.lead) {
       e.preventDefault();
@@ -2602,7 +2735,7 @@ function initDrawer() {
       return;
     }
     if (e.key === "Tab") {   // keep focus inside the dialog
-      const f = $$("a[href], button:not(:disabled), select, textarea, input", $("#drawer"));
+      const f = $$("a[href], button:not(:disabled):not([tabindex=\"-1\"]), select, textarea, input", $("#drawer"));
       if (!f.length) return;
       if (e.shiftKey && document.activeElement === f[0]) { f[f.length - 1].focus(); e.preventDefault(); }
       else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { f[0].focus(); e.preventDefault(); }
@@ -2627,7 +2760,7 @@ function favRow(l) {
     : h("span", { class: "fav-note none" }, "No notes yet");
   return h("li", {
     class: `fav${drawer.lead && drawer.lead.id === l.id ? " active" : ""}`, dataset: { id: l.id },
-    onclick: (e) => { if (!e.target.closest("a, .star-btn")) openLead(l); },
+    onclick: (e) => { if (!e.target.closest("a, .star-btn")) openLead(l, { list: favs.rows.map((x) => x.id) }); },
   },
     starButton(l),
     h("button", { type: "button", class: "fav-open" },
