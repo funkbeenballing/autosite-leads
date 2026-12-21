@@ -289,7 +289,7 @@ function onRoute() {
     if (a.dataset.route === name) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
-  const titles = { search: "Search", results: "Leads", favorites: "Favorites", history: "History", about: "About" };
+  const titles = { search: "Search", results: "Leads", favorites: "Favorites", pipeline: "Pipeline", history: "History", about: "About" };
   document.title = `${titles[name]} · AutoSite Leads`;
   const changed = currentRoute !== name;
   currentRoute = name;
@@ -2231,6 +2231,356 @@ function noteIndicator(l) {
   return h("span", { class: "note-ind", title: label, "aria-label": label },
     icon("note"), h("span", null, fmtInt(l.note_count)));
 }
+
+// ---------------------------------------------------------------- pipeline
+
+const PL_CAP = 100;
+/** Board order. Keyboard steps follow it, but never step into Opted out by accident. */
+const PL_ORDER = ["qualified", "site_built", "contacted", "won", "lost", "opted_out"];
+const PL_HINT = {
+  qualified: "Starred leads that are ready to work land here.",
+  site_built: "Leads whose demo site is built.",
+  contacted: "Leads you've reached out to.",
+  won: "Closed deals show up here.",
+  lost: "Leads that said no.",
+  opted_out: "Asked not to be contacted.",
+};
+const pipe = { all: false, cols: {}, seq: 0, error: null, loaded: false, chain: new Map(), menu: null };
+try { pipe.all = localStorage.getItem("pipeline.all") === "1"; } catch (e) { /* private mode */ }
+
+async function loadPipeline() {
+  const my = ++pipe.seq;
+  const get = async (status) => {
+    const q = new URLSearchParams({ status, per_page: String(PL_CAP), sort: "updated_at", dir: "desc" });
+    if (!pipe.all) q.set("favorite", "1");
+    const out = await api("GET", `/api/leads?${q}`);
+    return [status, { rows: out.rows || [], total: out.total || 0 }];
+  };
+  try {
+    const got = await Promise.all(PL_ORDER.map(get));
+    if (my !== pipe.seq) return;
+    pipe.cols = Object.fromEntries(got);
+    pipe.error = null;
+  } catch (e) {
+    if (my !== pipe.seq) return;
+    pipe.error = e.message;
+  }
+  pipe.loaded = true;
+  renderPipeline();
+}
+
+function plAnnounce(msg) { const l = $("#pl-live"); if (l) l.textContent = msg; }
+
+function plFind(id) {
+  for (const status of PL_ORDER) {
+    const col = pipe.cols[status];
+    const i = col ? col.rows.findIndex((r) => r.id === id) : -1;
+    if (i >= 0) return { lead: col.rows[i], status, index: i };
+  }
+  return null;
+}
+
+/** Lead ids in the order the board shows them, for next/prev in the drawer. */
+function plIds() {
+  return PL_ORDER.flatMap((s) => (pipe.cols[s] ? pipe.cols[s].rows.map((r) => r.id) : []));
+}
+
+function plPlace(lead, from, to, index = 0) {
+  const a = pipe.cols[from], b = pipe.cols[to];
+  const i = a.rows.indexOf(lead);
+  if (i >= 0) { a.rows.splice(i, 1); a.total = Math.max(0, a.total - 1); }
+  b.rows.splice(index, 0, lead);
+  b.total += 1;
+}
+
+/** Move a lead to another stage: instant on screen, saved in the background, undoable. */
+function plMove(id, to, { undoing = false } = {}) {
+  const run = (pipe.chain.get(id) || Promise.resolve()).then(() => plMoveNow(id, to, undoing));
+  pipe.chain.set(id, run.catch(() => {}));
+  return run;
+}
+
+async function plMoveNow(id, to, undoing) {
+  const at = plFind(id);
+  if (!at || at.status === to) return;
+  const { lead, status: from, index } = at;
+  const prev = { status: lead.status, updated_at: lead.updated_at };
+  lead.status = to;
+  lead.updated_at = new Date().toISOString();
+  plPlace(lead, from, to);
+  renderPipeline({ focus: id, celebrate: to === "won" ? id : null });
+  plAnnounce(`${lead.name} moved to ${STATUS_LABEL[to]}`);
+  let out;
+  try {
+    out = await api("PATCH", `/api/leads/${id}`, { status: to });
+  } catch (e) {
+    Object.assign(lead, prev);
+    plPlace(lead, to, from, index);
+    renderPipeline({ focus: id });
+    toast(`Couldn't move ${lead.name}: ${e.message}`, "err", 6000);
+    return;
+  }
+  Object.assign(lead, { status: out.lead.status, updated_at: out.lead.updated_at, status_reason: out.lead.status_reason });
+  afterLeadChange(out.lead);
+  if (currentRoute === "pipeline") renderPipeline({ keepFocus: true });
+  toast(undoing ? `Moved back to ${STATUS_LABEL[to]}` : `${lead.name} → ${STATUS_LABEL[to]}`, "ok",
+    undoing ? 3800 : 9000,
+    undoing ? null : { label: "Undo", fn: () => plMove(id, from, { undoing: true }) });
+}
+
+/** [ and ] step one stage; Opted out is only reached on purpose (menu or drag). */
+function plStep(id, dir) {
+  const at = plFind(id);
+  if (!at) return;
+  const i = PL_ORDER.indexOf(at.status);
+  let j = i + dir;
+  if (at.status === "opted_out") j = dir < 0 ? PL_ORDER.indexOf("lost") : i;
+  if (j === PL_ORDER.indexOf("opted_out") && dir > 0) j = i;
+  if (j < 0 || j >= PL_ORDER.length || j === i) {
+    plAnnounce(`${at.lead.name} is already at the ${dir < 0 ? "first" : "last"} stage`);
+    toast(dir < 0 ? "Already at the first stage" : "Last stage. Use Move to… for Opted out", "info", 2600);
+    return;
+  }
+  plMove(id, PL_ORDER[j]);
+}
+
+function plCloseMenu(refocus = false) {
+  if (!pipe.menu) return;
+  const { el, btn } = pipe.menu;
+  el.remove();
+  btn.setAttribute("aria-expanded", "false");
+  pipe.menu = null;
+  if (refocus) btn.focus();
+}
+
+function plOpenMenu(btn, lead) {
+  const reopen = pipe.menu && pipe.menu.btn === btn;
+  plCloseMenu();
+  if (reopen) return;
+  const cur = plFind(lead.id);
+  const items = PL_ORDER.map((s) => h("button", {
+    type: "button", role: "menuitem", class: "pl-menu-item", disabled: cur && cur.status === s,
+    onclick: (e) => { e.stopPropagation(); plCloseMenu(); plMove(lead.id, s); },
+  }, STATUS_LABEL[s], cur && cur.status === s ? h("span", { class: "pl-menu-cur" }, "current") : null));
+  const el = h("div", { class: "pl-menu", role: "menu", "aria-label": `Move ${lead.name} to` }, ...items);
+  el.addEventListener("keydown", (e) => {
+    const its = $$(".pl-menu-item:not(:disabled)", el), i = its.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") { e.preventDefault(); its[(i + 1) % its.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); its[(i - 1 + its.length) % its.length].focus(); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); plCloseMenu(true); }
+    else if (e.key === "Tab") plCloseMenu();
+  });
+  btn.setAttribute("aria-expanded", "true");
+  el.style.visibility = "hidden";
+  document.body.append(el);                    // outside the scrolling lane, so it can't be clipped
+  const r = btn.getBoundingClientRect(), mh = el.offsetHeight, mw = el.offsetWidth;
+  const top = r.bottom + 4 + mh > innerHeight - 8 ? Math.max(8, r.top - 4 - mh) : r.bottom + 4;
+  el.style.top = `${top}px`;
+  el.style.left = `${Math.max(8, Math.min(r.right - mw, innerWidth - mw - 8))}px`;
+  el.style.visibility = "";
+  pipe.menu = { el, btn };
+  const first = $$(".pl-menu-item:not(:disabled)", el)[0];
+  if (first) first.focus();
+}
+
+window.addEventListener("resize", () => plCloseMenu());
+document.addEventListener("scroll", () => plCloseMenu(), true);
+document.addEventListener("click", (e) => {
+  if (pipe.menu && !pipe.menu.el.contains(e.target) && !pipe.menu.btn.contains(e.target)) plCloseMenu();
+});
+
+function plStar(lead) {
+  const b = h("button", { type: "button", class: "star-btn", dataset: { lead: lead.id } }, icon("star"));
+  paintStar(b, !!lead.favorite);
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const on = !lead.favorite;
+    lead.favorite = on;                       // our copy; setStar updates the others
+    setStar(lead.id, on);
+  });
+  return b;
+}
+
+function plCard(lead, status) {
+  const note = (lead.notes || "").trim();
+  const noteInd = noteIndicator(lead);
+  if (noteInd && note) noteInd.title = note.length > 140 ? note.slice(0, 140) + "…" : note;
+  const moveBtn = h("button", {
+    type: "button", class: "pl-move", "aria-haspopup": "menu", "aria-expanded": "false",
+    "aria-label": `Move ${lead.name} to another stage`, title: "Move to… ( [ and ] step left and right )",
+  }, "Move", icon("arrowRight"));
+  moveBtn.addEventListener("click", (e) => { e.stopPropagation(); plOpenMenu(moveBtn, lead); });
+  const card = h("div", {
+    class: "pl-card", role: "listitem", tabindex: "-1", draggable: "true",
+    dataset: { id: lead.id, status },
+    "aria-label": `${lead.name}, ${nicheName(lead.niche) || "business"}, ${STATUS_LABEL[status]}`,
+  },
+    h("div", { class: "pl-top" }, h("div", { class: "pl-name", title: lead.name }, lead.name), plStar(lead)),
+    h("div", { class: "pl-meta" }, nicheName(lead.niche) || "—",
+      lead.city ? h("span", { class: "pl-city" }, ` · ${String(lead.city).split(",")[0]}`) : null),
+    lead.phone ? h("div", { class: "pl-phone" }, fmtPhone(lead.phone)) : h("div", { class: "pl-phone none" }, "No phone"),
+    h("div", { class: "pl-foot" },
+      noteInd,
+      h("span", { class: "pl-when", title: lead.updated_at ? new Date(lead.updated_at).toLocaleString() : "" },
+        icon("clock"), timeAgo(lead.updated_at) || "—"),
+      moveBtn));
+  card.addEventListener("click", () => { plCloseMenu(); openLead(lead.id, { list: plIds() }); });
+  card.addEventListener("dragstart", (e) => {
+    plCloseMenu();
+    e.dataTransfer.setData("text/plain", String(lead.id));
+    e.dataTransfer.effectAllowed = "move";
+    card.classList.add("dragging");
+    $("#pl-board").classList.add("dragging");
+  });
+  card.addEventListener("dragend", () => {
+    card.classList.remove("dragging");
+    $("#pl-board").classList.remove("dragging");
+    for (const l of $$(".pl-lane.drop-over")) l.classList.remove("drop-over");
+  });
+  return card;
+}
+
+function plLane(status) {
+  const col = pipe.cols[status] || { rows: [], total: 0 };
+  const label = STATUS_LABEL[status];
+  const list = h("div", { class: "pl-list", role: "list", "aria-label": `${label} leads` });
+  if (!col.rows.length) {
+    list.append(h("div", { class: "pl-empty" },
+      h("b", null, "Drop a lead here"), h("span", null, PL_HINT[status])));
+  }
+  for (const r of col.rows) list.append(plCard(r, status));
+  const lane = h("section", { class: `pl-lane s-${status}`, dataset: { status }, "aria-label": label },
+    h("header", { class: "pl-head" },
+      h("span", { class: `pl-dot s-${status}`, "aria-hidden": "true" }),
+      h("h2", null, label),
+      h("span", { class: "pl-count", "aria-label": plural(col.total, "lead") }, fmtInt(col.total))),
+    list);
+  if (col.total > col.rows.length) {
+    const q = new URLSearchParams({ status });
+    if (!pipe.all) q.set("favorite", "1");
+    lane.append(h("a", { class: "pl-more", href: `#/results?${q}` },
+      `+${fmtInt(col.total - col.rows.length)} more — view in Results`));
+  }
+  lane.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    lane.classList.add("drop-over");
+  });
+  lane.addEventListener("dragleave", (e) => { if (!lane.contains(e.relatedTarget)) lane.classList.remove("drop-over"); });
+  lane.addEventListener("drop", (e) => {
+    e.preventDefault();
+    lane.classList.remove("drop-over");
+    const id = +e.dataTransfer.getData("text/plain");
+    if (id) plMove(id, status);
+  });
+  return lane;
+}
+
+function renderPipeline({ focus = null, celebrate = null, keepFocus = false } = {}) {
+  const board = $("#pl-board");
+  if (!board) return;
+  plCloseMenu();
+  const keep = keepFocus && document.activeElement && document.activeElement.closest
+    ? (document.activeElement.closest(".pl-card") || {}).dataset : null;
+  if (keep) focus = +keep.id;
+  const scroll = Object.fromEntries($$(".pl-lane", board).map((l) => [l.dataset.status, $(".pl-list", l).scrollTop]));
+  const boardX = board.scrollLeft;
+  $("#pl-all").checked = pipe.all;
+  const total = PL_ORDER.reduce((n, s) => n + (pipe.cols[s] ? pipe.cols[s].total : 0), 0);
+  if (pipe.error) {
+    board.replaceChildren(h("div", { class: "empty" }, h("div", { class: "empty-icon" }, icon("alert")),
+      h("h2", null, "Couldn't load the pipeline"), h("p", null, pipe.error),
+      h("button", { class: "btn", type: "button", onclick: () => loadPipeline() }, icon("refresh"), "Try again")));
+    $("#pl-sub").textContent = "";
+    return;
+  }
+  $("#pl-sub").textContent = !pipe.loaded ? "Loading…" : pipe.all
+    ? `${plural(total, "lead")} across every stage`
+    : `${plural(total, "starred lead")} in the pipeline. Star a lead to add it.`;
+  const closed = h("div", { class: "pl-col pl-closed" },
+    h("div", { class: "pl-group-title" }, "Closed"), plLane("lost"), plLane("opted_out"));
+  board.replaceChildren(
+    ...["qualified", "site_built", "contacted", "won"].map((s) => h("div", { class: "pl-col" }, plLane(s))), closed);
+  const old = $("#pl-onboard");
+  if (old) old.remove();
+  if (pipe.loaded && !total && !pipe.all) {
+    board.before(h("div", { class: "pl-onboard", id: "pl-onboard" }, icon("star"),
+      h("div", null, h("b", null, "Nothing starred yet."),
+        " Star the leads you want to work from Results, or show ",
+        h("button", { type: "button", class: "link-btn", onclick: () => { $("#pl-all").click(); } }, "all qualified leads"), ".")));
+  }
+  board.scrollLeft = boardX;
+  for (const l of $$(".pl-lane", board)) $(".pl-list", l).scrollTop = scroll[l.dataset.status] || 0;
+  const cards = $$(".pl-card", board);
+  const target = focus && cards.find((c) => +c.dataset.id === focus);
+  if (target) {
+    target.tabIndex = 0;
+    if (focus) target.focus({ preventScroll: false });
+  } else if (cards[0]) cards[0].tabIndex = 0;
+  if (celebrate && target) plCelebrate(target);
+}
+
+function plCelebrate(card) {
+  card.classList.add("celebrate");
+  const wrap = h("span", { class: "pl-sparks", "aria-hidden": "true" });
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * Math.PI * 2, d = 34 + (i % 3) * 12;
+    wrap.append(h("i", { style: `--dx:${Math.round(Math.cos(a) * d)}px;--dy:${Math.round(Math.sin(a) * d)}px;--c:${i % 3}` }));
+  }
+  card.append(wrap);
+  setTimeout(() => { card.classList.remove("celebrate"); wrap.remove(); }, 1400);
+}
+
+/** Roving focus between cards: ↑↓ in a stage, ←→ to the neighbouring stage. */
+function plMoveFocus(card, key) {
+  const lanes = $$(".pl-lane", $("#pl-board"));
+  const lane = card.closest(".pl-lane"), li = lanes.indexOf(lane);
+  const here = $$(".pl-card", lane), i = here.indexOf(card);
+  let next = null;
+  if (key === "ArrowDown") next = here[i + 1];
+  else if (key === "ArrowUp") next = here[i - 1];
+  else {
+    const step = key === "ArrowRight" ? 1 : -1;
+    for (let j = li + step; j >= 0 && j < lanes.length && !next; j += step) {
+      const cs = $$(".pl-card", lanes[j]);
+      if (cs.length) next = cs[Math.min(i, cs.length - 1)];
+    }
+  }
+  if (!next) return;
+  card.tabIndex = -1;
+  next.tabIndex = 0;
+  next.focus();
+}
+
+function plKey(e) {
+  const card = e.target.closest && e.target.closest(".pl-card");
+  if (!card || e.target !== card) return;
+  const id = +card.dataset.id;
+  if (e.key === "[" || (e.altKey && e.key === "ArrowLeft")) { e.preventDefault(); plStep(id, -1); }
+  else if (e.key === "]" || (e.altKey && e.key === "ArrowRight")) { e.preventDefault(); plStep(id, 1); }
+  else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); card.click(); }
+  else if (e.key.startsWith("Arrow") && !e.altKey && !e.ctrlKey && !e.metaKey) { e.preventDefault(); plMoveFocus(card, e.key); }
+  else if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey) { e.preventDefault(); $(".star-btn", card).click(); }
+  else if (e.key === "m" || e.key === "M") { e.preventDefault(); $(".pl-move", card).click(); }
+}
+
+pages.pipeline = {
+  show(params, changed) {
+    if (!pages.pipeline.wired) {
+      pages.pipeline.wired = true;
+      $("#pl-board").addEventListener("keydown", plKey);
+      $("#pl-all").addEventListener("change", (e) => {
+        pipe.all = e.target.checked;
+        try { localStorage.setItem("pipeline.all", pipe.all ? "1" : "0"); } catch (err) { /* ignore */ }
+        pipe.loaded = false;
+        loadPipeline();
+      });
+    }
+    refreshStats();
+    if (!pipe.loaded || changed) loadPipeline();
+    renderPipeline();
+  },
+};
 
 // ---------------------------------------------------------------- drawer
 
