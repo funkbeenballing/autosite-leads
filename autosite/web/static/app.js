@@ -1200,9 +1200,9 @@ function homeStat(label, value) {
     h("div", { class: "k" }, label));
 }
 
-function homeFavRow(l) {
+function homeFavRow(l, ids) {
   const snippet = firstLine(l.notes);
-  return h("button", { type: "button", class: "home-fav", onclick: () => openLead(l) },
+  return h("button", { type: "button", class: "home-fav", onclick: () => openLead(l, { list: ids }) },
     h("span", { class: "home-fav-name" }, l.name || "Unnamed"),
     h("span", { class: `home-fav-note${snippet ? "" : " none"}` }, snippet || "No notes yet"));
 }
@@ -1215,7 +1215,7 @@ function buildHomeStrip(s, favs) {
   } else if (!favs.length) {
     body = h("p", { class: "home-empty" }, "No starred leads yet. Tap the star on a lead in Results to keep it here.");
   } else {
-    body = h("ul", { class: "home-favs" }, ...favs.map((l) => h("li", null, homeFavRow(l))));
+    body = h("ul", { class: "home-favs" }, ...favs.map((l) => h("li", null, homeFavRow(l, favs.map((x) => x.id)))));
   }
   return [
     h("h3", null, "Pick up where you left off"),
@@ -2945,6 +2945,7 @@ function afterLeadChange(fresh) {
   refreshStats();
   if (currentRoute === "favorites") loadFavorites(true);
   else if (currentRoute === "results") loadFacets();
+  else if (currentRoute === "pipeline" && drawer.lead) loadPipeline();  // status changed from the drawer
 }
 
 let statusBusy = false;

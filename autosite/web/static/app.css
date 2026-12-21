@@ -886,8 +886,8 @@ i.pm-fail { background: var(--bad); }
   display: flex; gap: 14px; align-items: flex-start; flex: 1; min-height: 0;
   overflow-x: auto; padding: 2px 2px 16px; scroll-snap-type: x proximity; outline: none;
 }
-.pl-col { flex: 1 0 218px; max-width: 320px; min-width: 0; scroll-snap-align: start; }
-.pl-col.pl-closed { flex: 0.8 0 190px; display: flex; flex-direction: column; gap: 10px; }
+.pl-col { flex: 1 0 168px; max-width: 320px; min-width: 0; scroll-snap-align: start; }
+.pl-col.pl-closed { flex: 0.8 0 150px; display: flex; flex-direction: column; gap: 10px; }
 .pl-group-title {
   font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
   color: var(--muted); padding: 0 4px;
