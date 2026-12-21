@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 
+from autosite import counties as counties_mod
 from autosite import db, export, nlq, presets, service
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -75,6 +76,7 @@ class AppState:
         self.current_run: int | None = None
         self.search_thread: threading.Thread | None = None
         self.logs: dict[int, list[str]] = {}
+        self.progress: dict[int, dict] = {}
         self.last_seen = time.monotonic()
         self.idle_timeout = idle_timeout
         self.quit_grace = QUIT_GRACE
@@ -103,9 +105,16 @@ class AppState:
         if len(lines) > MAX_LOG_LINES:
             del lines[: len(lines) - MAX_LOG_LINES]
 
+    def set_progress(self, run_id: int, p: dict) -> None:
+        if run_id in self.cancelled:
+            raise _Cancelled()
+        self.progress[run_id] = dict(p)
+
     def forget_old_logs(self) -> None:
         for rid in sorted(self.logs)[:-KEEP_LOGS_FOR_RUNS]:
             self.logs.pop(rid, None)
+        for rid in sorted(self.progress)[:-KEEP_LOGS_FOR_RUNS]:
+            self.progress.pop(rid, None)
 
 
 def niche_list() -> list[dict]:
@@ -176,32 +185,99 @@ def suggest_niches(text: str | None, n: int = 3) -> list[dict]:
 
 # ---------------------------------------------------------------- search thread
 
-def _build_parsed(body: dict) -> nlq.ParsedQuery:
+def _clean_niche(text) -> str | None:
+    niche = str(text).strip().lower()[:80]
+    if not niche:
+        return None
+    return niche if niche in presets.NICHES else (presets.match_niche(niche) or niche)
+
+
+def _build_parsed(body: dict, conn=None) -> nlq.ParsedQuery:
+    """Search request body -> ParsedQuery. Area is a city OR counties (or a
+    saved region); business types come as `niches` (list) or `niche` (text,
+    maybe comma separated). Raises HTTPError(400) in plain English."""
     q = str(body.get("q") or "").strip()[:300]
     parsed = nlq.parse_query(q) if q else nlq.ParsedQuery(raw="")
-    if body.get("niche") is not None:
-        niche = str(body["niche"]).strip().lower()[:80] or None
-        if niche and niche not in presets.NICHES:
-            niche = presets.match_niche(niche) or niche
-        parsed.niche = niche
+    raw_niches = body.get("niches")
+    if raw_niches is None and body.get("niche") is not None:
+        raw_niches = str(body["niche"]).split(",")
+    if raw_niches is not None:
+        if isinstance(raw_niches, str):
+            raw_niches = raw_niches.split(",")
+        if not isinstance(raw_niches, list):
+            raise HTTPError(400, "Business types must be a list.")
+        keys: list[str] = []
+        for n in raw_niches:
+            k = _clean_niche(n) if isinstance(n, str) else None
+            if k and k not in keys:
+                keys.append(k)
+        parsed.niches = keys
+        parsed.niche = keys[0] if keys else None
+    elif parsed.niche and not parsed.niches:
+        parsed.niches = [parsed.niche]
+    if len(parsed.niches) > service.MAX_NICHES:
+        raise HTTPError(400, f"Pick at most {service.MAX_NICHES} business types "
+                             f"(you picked {len(parsed.niches)}).")
     if body.get("city") is not None:
-        parsed.city = str(body["city"]).strip()[:120] or None
+        city = str(body["city"]).strip()[:120] or None
+        parsed.city = city
+        if city:
+            parsed.counties, parsed.region_id, parsed.region_name = [], None, None
+    region_id = body.get("region_id")
+    if region_id not in (None, ""):
+        try:
+            region_id = int(region_id)
+        except (TypeError, ValueError):
+            raise HTTPError(400, "region_id must be a number.") from None
+        region = (conn and db.get_region(conn, region_id))
+        if not region:
+            raise HTTPError(400, "That saved region doesn't exist any more. "
+                                 "Pick its counties again.")
+        parsed.counties = list(region["counties"])
+        parsed.region_id, parsed.region_name = region["id"], region["name"]
+        parsed.city = None
+    elif body.get("counties") is not None:
+        raw = body["counties"]
+        if not isinstance(raw, list):
+            raise HTTPError(400, "Counties must be a list of county codes.")
+        if raw:
+            try:
+                parsed.counties = counties_mod.normalize_fips(
+                    raw, maximum=counties_mod.MAX_REGION_COUNTIES)
+            except ValueError as e:
+                raise HTTPError(400, str(e)) from None
+            parsed.region_id = parsed.region_name = None
+            parsed.city = None
+    if len(parsed.counties) > counties_mod.MAX_REGION_COUNTIES:
+        raise HTTPError(400, f"Pick at most {counties_mod.MAX_REGION_COUNTIES} counties "
+                             f"(you picked {len(parsed.counties)}).")
     if body.get("website") is not None:
         parsed.website = str(body["website"]).strip().lower()
     if body.get("source") is not None:
         parsed.source = str(body["source"]).strip().lower()
     if body.get("require_phone") is not None:
         parsed.require_phone = bool(body["require_phone"])
-    parsed.niche_known = bool(parsed.niche and parsed.niche in presets.NICHES)
+    parsed.niche_known = any(k in presets.NICHES for k in parsed.niches)
     if parsed.website not in nlq.WEBSITE_VALUES:
         raise HTTPError(400, "Website must be none, has or any.")
     if parsed.source not in nlq.SOURCE_VALUES:
         raise HTTPError(400, "Source must be auto, osm or google.")
-    if not parsed.niche:
+    if not parsed.niches:
         raise HTTPError(400, "Tell me what kind of business to look for, e.g. \"restaurants\".")
-    if not parsed.city:
-        raise HTTPError(400, "Tell me which city to search, e.g. \"in Chicago\".")
+    if not parsed.city and not parsed.counties:
+        raise HTTPError(400, "Tell me which city to search, e.g. \"in Chicago\", "
+                             "or pick counties on the map.")
     return parsed
+
+
+def region_json(region: dict) -> dict:
+    """A saved region with its counties spelled out, so the page never needs FIPS codes."""
+    out = []
+    for code in region["counties"]:
+        c = counties_mod.get(code)
+        if c:
+            out.append({"fips": c.fips, "name": c.name, "display": c.display, "state": c.state})
+    return {**region, "counties": out}
 
 
 def _run_search_thread(state: AppState, run_id: int, parsed: nlq.ParsedQuery) -> None:
@@ -214,7 +290,9 @@ def _run_search_thread(state: AppState, run_id: int, parsed: nlq.ParsedQuery) ->
         summary = service.run_search(
             conn, state.settings, parsed, run_id=run_id,
             osm_transport=t.get("osm"), places_transport=t.get("places"),
-            geo_transport=t.get("geo"), log=log)
+            geo_transport=t.get("geo"), log=log,
+            progress=lambda p: state.set_progress(run_id, p),
+            osm_pause=t.get("osm_pause"), sleep=t.get("sleep"))
         summary = dict(summary or {})
         fields = {"status": "done", "summary": summary}
         for k in ("found", "new", "qualified"):
@@ -348,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise HTTPError(405, "Method not allowed.")
         except HTTPError as e:
-            if e.status in (413, 415, 400) and method in ("POST", "PATCH"):
+            if e.status in (413, 415, 400) and method in ("POST", "PATCH", "PUT"):
                 self.close_connection = True
             self._error(e.status, e.message, **e.extra)
         except (BrokenPipeError, ConnectionResetError):
@@ -414,6 +492,13 @@ class Handler(BaseHTTPRequestHandler):
             if method != "POST":
                 raise HTTPError(405, "Method not allowed.")
             return self._cancel(int(m.group(1)))
+        m = re.fullmatch(r"regions/(\d+)", route)
+        if m:
+            if method == "PUT":
+                return self._update_region(int(m.group(1)))
+            if method == "DELETE":
+                return self._delete_region(int(m.group(1)))
+            raise HTTPError(405, "Method not allowed.")
         m = re.fullmatch(r"(runs|leads)/(\d+)", route)
         if m:
             kind, ident = m.group(1), int(m.group(2))
@@ -428,6 +513,9 @@ class Handler(BaseHTTPRequestHandler):
             ("GET", "health"): lambda: self._json({"ok": True, "app": "autosite"}),
             ("POST", "parse"): self._parse,
             ("POST", "search"): self._search,
+            ("POST", "plan"): self._plan,
+            ("GET", "regions"): self._list_regions,
+            ("POST", "regions"): self._create_region,
             ("GET", "runs"): lambda: self._runs(query),
             ("GET", "leads"): lambda: self._leads(query),
             ("GET", "facets"): lambda: self._facets(query),
@@ -460,32 +548,51 @@ class Handler(BaseHTTPRequestHandler):
         d["suggestions"] = (suggest_niches(parsed.niche)
                             if parsed.niche and not d.get("osm_supported") else [])
         d["google_key"] = bool(getattr(self.state.settings, "api_key", ""))
-        self._json({**d, "niches": niche_list()})
+        # `niches` = the business types found in the text; the full catalogue is `known_niches`.
+        self._json({**d, "known_niches": niche_list()})
 
-    def _search(self) -> None:
-        body = self._body()
-        parsed = _build_parsed(body)
+    def _check_search(self, body: dict) -> nlq.ParsedQuery:
+        """Parse and validate a search body; HTTPError(400) says what to fix."""
         state = self.state
-        # Refuse searches that can't work, before a run is recorded.
+        parsed = self._with_conn(lambda c: _build_parsed(body, c))
         try:
             source = service.pick_source(state.settings, parsed.source)
         except ValueError as e:
             raise HTTPError(400, str(e), reason="no_key") from None
-        if source == "osm" and not presets.niche_config(parsed.niche).get("osm"):
-            raise HTTPError(
-                400, f"I can't search OpenStreetMap for \"{parsed.niche}\" yet. "
-                     "Pick one of the built-in business types"
-                     + (" or use Google (needs an API key)." if not state.settings.api_key
-                        else " or choose Google as the source."),
-                reason="unknown_niche", suggestions=suggest_niches(parsed.niche))
+        if source == "osm":
+            for niche in parsed.niches:
+                if not presets.niche_config(niche).get("osm"):
+                    raise HTTPError(
+                        400, f"I can't search OpenStreetMap for \"{niche}\" yet. "
+                             "Pick one of the built-in business types"
+                             + (" or use Google (needs an API key)." if not state.settings.api_key
+                                else " or choose Google as the source."),
+                        reason="unknown_niche", suggestions=suggest_niches(niche))
+        try:
+            service.plan_search(parsed, state.settings)
+        except ValueError as e:
+            raise HTTPError(400, str(e)) from None
+        return parsed
+
+    def _plan(self) -> None:
+        """What a search would cost, with no network and no run recorded."""
+        parsed = self._check_search(self._body())
+        self._json(service.plan_search(parsed, self.state.settings))
+
+    def _search(self) -> None:
+        body = self._body()
+        parsed = self._check_search(body)
+        state = self.state
         if not state.search_lock.acquire(blocking=False):
             raise HTTPError(409, "A search is already running. Wait for it to finish.",
                             run_id=state.current_run)
         try:
+            niche_text = ",".join(parsed.niches)
+            area = service.area_name(parsed)
             label = (str(body.get("q") or "").strip()[:300]
-                     or f"{parsed.niche} in {parsed.city}")
+                     or f"{niche_text} in {area}")
             run_id = self._with_conn(lambda c: db.create_run(
-                c, query=label, niche=parsed.niche, city=parsed.city, source=parsed.source,
+                c, query=label, niche=niche_text, city=area, source=parsed.source,
                 website=parsed.website, require_phone=parsed.require_phone))
             with state.guard:
                 state.current_run = run_id
@@ -502,6 +609,46 @@ class Handler(BaseHTTPRequestHandler):
             raise
         self._json({"run_id": run_id, "query": parsed.to_dict()}, 202)
 
+    # --------------------------------------------------- regions
+
+    def _list_regions(self) -> None:
+        regions = self._with_conn(db.list_regions)
+        self._json({"regions": [region_json(r) for r in regions]})
+
+    @staticmethod
+    def _region_error(e: ValueError) -> HTTPError:
+        return HTTPError(409 if isinstance(e, db.DuplicateRegion) else 400, str(e))
+
+    def _create_region(self) -> None:
+        body = self._body()
+
+        def do(c):
+            try:
+                return db.create_region(c, body.get("name"), body.get("counties"))
+            except ValueError as e:
+                raise self._region_error(e) from None
+        self._json({"region": region_json(self._with_conn(do))}, 201)
+
+    def _update_region(self, region_id: int) -> None:
+        body = self._body()
+        if "name" not in body and "counties" not in body:
+            raise HTTPError(400, "Nothing to change: send a name and/or counties.")
+
+        def do(c):
+            try:
+                return db.update_region(c, region_id, body.get("name"), body.get("counties"))
+            except ValueError as e:
+                raise self._region_error(e) from None
+        region = self._with_conn(do)
+        if region is None:
+            raise HTTPError(404, "No such region.")
+        self._json({"region": region_json(region)})
+
+    def _delete_region(self, region_id: int) -> None:
+        if not self._with_conn(lambda c: db.delete_region(c, region_id)):
+            raise HTTPError(404, "No such region.")
+        self._json({"ok": True})
+
     def _runs(self, query: dict) -> None:
         try:
             limit = max(1, min(int(query.get("limit") or 20), 500))
@@ -515,6 +662,7 @@ class Handler(BaseHTTPRequestHandler):
         if run is None:
             raise HTTPError(404, "No such search.")
         run["log"] = list(self.state.logs.get(run_id, []))
+        run["progress"] = self.state.progress.get(run_id)
         self._json(run)
 
     @staticmethod

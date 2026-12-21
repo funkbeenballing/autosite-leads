@@ -45,3 +45,13 @@ def _no_real_network(monkeypatch):
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", opener_open)
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _fast_overpass_pauses(monkeypatch):
+    """The polite 2 s pause between Overpass queries and the 20 s retry wait
+    are real in the app; tests that don't inject a fake sleep shouldn't wait."""
+    from autosite import finder
+    monkeypatch.setattr(finder, "OSM_PAUSE", 0.0)
+    monkeypatch.setattr(finder, "OSM_RETRY_WAIT", 0.0)
+    yield

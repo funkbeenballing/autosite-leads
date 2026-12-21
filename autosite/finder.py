@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -66,6 +67,7 @@ class FindResult:
     cells_split: int = 0
     stopped_early: str | None = None
     saturated_cells: list[str] = field(default_factory=list)
+    failed_areas: list[str] = field(default_factory=list)
 
 
 _STATE_ZIP = re.compile(r"^[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?$")
@@ -221,4 +223,103 @@ def find_osm(
             result.duplicates += 1
     conn.commit()
     log(f"OpenStreetMap returned {len(places)} named places.")
+    return result
+
+
+OSM_PAUSE = 2.0        # seconds between Overpass queries (fair use)
+OSM_RETRY_WAIT = 20.0  # seconds before retrying a failed query once
+
+
+def find_osm_areas(
+    conn: sqlite3.Connection,
+    transport: osm.Transport,
+    *,
+    niches: list[str],
+    areas: list,
+    run_id: int | None = None,
+    log: Callable[[str], None] = lambda _m: None,
+    progress: Callable[[dict], None] = lambda _p: None,
+    pause: float | None = None,
+    sleep: Callable[[float], None] | None = None,
+    retry_wait: float | None = None,
+) -> FindResult:
+    """OpenStreetMap search for several business types over several areas.
+
+    `areas` is a list of (label, bbox, county_or_None). One Overpass query per
+    area covers every type. Queries run one after another with a pause between
+    them. A failed query is retried once after a wait; if it fails again its
+    label goes to result.failed_areas and the search carries on. If every area
+    failed, the last OSMError is raised. When a county is given, places outside
+    its boundary (the bbox is only a rectangle) are dropped.
+    """
+    from autosite import counties as cmod
+    # Defaults are looked up per call so tests can shrink them.
+    pause = OSM_PAUSE if pause is None else pause
+    retry_wait = OSM_RETRY_WAIT if retry_wait is None else retry_wait
+    sleep = sleep or time.sleep
+    filters, labels = {}, {}
+    for n in niches:
+        cfg = niche_config(n)
+        if not cfg.get("osm"):
+            raise ValueError(f"OpenStreetMap has no reliable tag for {n!r}; "
+                             "use Google for this type.")
+        filters[n] = cfg["osm"]
+        labels[n] = cfg.get("label") or n
+    result = FindResult()
+    total = len(areas)
+    last_error: osm.OSMError | None = None
+    ok = 0
+    seen_ids: set[str] = set()   # tiles and county edges overlap; count each place once
+    for i, (label, bbox, county) in enumerate(areas, start=1):
+        if i > 1:
+            sleep(pause)
+        progress({"done": i - 1, "total": total, "current": label, "found": result.seen})
+        places = None
+        for attempt in (1, 2):
+            try:
+                places = osm.search_multi(transport, filters, bbox, labels, label)
+                break
+            except osm.OSMError as e:
+                last_error = e
+                if attempt == 1:
+                    log(f"{label}: OpenStreetMap didn't answer. Waiting {int(retry_wait)} "
+                        "seconds, then trying once more...")
+                    sleep(retry_wait)
+        result.requests += 1
+        result.cells_searched += 1
+        if places is None:
+            result.failed_areas.append(label)
+            log(f"{label}: skipped (OpenStreetMap kept failing).")
+            progress({"done": i, "total": total, "current": label, "found": result.seen,
+                      "failed": list(result.failed_areas)})
+            continue
+        ok += 1
+        kept = 0
+        for key, p, lat, lon in places:
+            if county is not None and not cmod.contains(county, lat, lon):
+                continue
+            if p["place_id"] in seen_ids:
+                continue
+            seen_ids.add(p["place_id"])
+            kept += 1
+            result.seen += 1
+            if p["business_status"] == "CLOSED_PERMANENTLY":
+                result.skipped_closed += 1
+                continue
+            outcome = db.upsert_lead(conn, {
+                **p, "niche": key, "source": "osm", "category": labels[key],
+                "source_query": f"osm {' '.join(filters[key])} in {label}", "area": label,
+                "city": p.get("town") or label, "last_run_id": run_id})
+            if outcome == "inserted":
+                result.inserted += 1
+            elif outcome == "updated":
+                result.updated += 1
+            else:
+                result.duplicates += 1
+        conn.commit()
+        log(f"{label}: {kept} named places.")
+        progress({"done": i, "total": total, "current": label, "found": result.seen,
+                  "failed": list(result.failed_areas)})
+    if total and ok == 0 and last_error is not None:
+        raise last_error
     return result

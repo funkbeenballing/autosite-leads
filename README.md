@@ -66,6 +66,16 @@ It opens in its own window, like a normal app.
   then a summary with a button to view the leads. Big cities can take up to a
   minute; press **Cancel** in the progress panel to stop and search something
   else. Press Ctrl+K or `/` from anywhere to jump to the search box.
+  - **Several business types**: click as many type chips as you like (up to
+    12). One map search covers all of them.
+  - **Counties and regions**: switch "Where" to **Counties**, pick a state and
+    click counties on the map (up to 30). **Save as region** keeps the set
+    under a name (say "Milwaukee metro") so you can load it with one click.
+    Removing a county or deleting a region can be undone from the toast.
+  - Each county is its own map search, run one at a time with a short pause
+    so the free OpenStreetMap server isn't overloaded. The loading screen
+    shows which county is running, how many are done and the time left. If a
+    county fails twice it is skipped and the summary says which.
 - **Results**: every lead in a table. Filter by text, status, business type,
   city, source, "has phone" and website; click a column title to sort; click
   a row for details (Maps link, notes, status). **Export** saves exactly what
@@ -81,6 +91,7 @@ Example searches:
 - `auto repair Milwaukee`
 - `coffee shops in Madison, WI`
 - `all bakeries in Denver` (with or without a website)
+- `plumbers and electricians in Milwaukee County, WI`
 
 Searches for a kind of business the app doesn't know (say "dog walkers")
 can't run on the free map data; the app says so and suggests the closest
@@ -156,6 +167,8 @@ in `.env`, default 32 a day and 900 a month).
 ```
 python -m autosite find --niche "auto repair" --city "Milwaukee, WI" -v
 python -m autosite find --source osm ...     # force a source: osm or google
+python -m autosite find --niche "restaurants,cafes" --county "Milwaukee County, WI" --county "Waukesha County, WI"
+python -m autosite find --niche plumbers --region "Milwaukee metro"   # a region saved in the app
 python -m autosite stats
 python -m autosite export --status qualified --out exports/qualified.csv
 python -m autosite export --status qualified --out exports/qualified.xlsx   # Excel
@@ -191,8 +204,12 @@ Tests use a fake Places API and never spend requests.
 - Map data (c) [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
   available under the ODbL. Credit OpenStreetMap if you show or share leads
   that came from it.
+- County boundaries come from the US Census Bureau (public domain) through
+  [us-atlas](https://github.com/topojson/us-atlas) (ISC license, see
+  `autosite/web/static/us-atlas-LICENSE.txt`).
 - The free OpenStreetMap servers (Overpass and Nominatim) are shared and run
-  by volunteers. Use the tool lightly: a few searches at a time, not bulk
+  by volunteers. County searches run one query at a time with a pause in
+  between, capped at 60 queries a search. Use the tool lightly: a few searches at a time, not bulk
   scraping. Heavy use can get you blocked. See the
   [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/).
 - If you use Google Places, follow Google's terms, which limit storing and

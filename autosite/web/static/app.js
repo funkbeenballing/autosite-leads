@@ -126,13 +126,23 @@ async function api(method, path, body) {
 
 // ---------------------------------------------------------------- toasts
 
-function toast(msg, kind = "ok", ms = 3800) {
+/** The most recent toast with an Undo button; Ctrl+Z runs it too. */
+let lastUndo = null;
+
+/** `action` = { label, fn } adds a button (used for Undo). */
+function toast(msg, kind = "ok", ms = 3800, action = null) {
   const t = h("div", { class: `toast ${kind}`, role: kind === "err" ? "alert" : "status" },
-    icon(kind === "err" ? "alert" : kind === "info" ? "info" : "check"), h("div", null, msg));
+    icon(kind === "err" ? "alert" : kind === "info" ? "info" : "check"), h("div", { class: "msg" }, msg));
   $("#toasts").append(t);
   const close = () => { t.classList.add("out"); setTimeout(() => t.remove(), 200); };
-  setTimeout(close, ms);
+  setTimeout(() => { close(); if (lastUndo && lastUndo.el === t) lastUndo = null; }, ms);
   t.addEventListener("click", close);
+  if (action) {
+    const run = () => { if (lastUndo && lastUndo.el === t) lastUndo = null; close(); action.fn(); };
+    t.append(h("button", { type: "button", class: "toast-act",
+                           onclick: (e) => { e.stopPropagation(); run(); } }, action.label));
+    lastUndo = { el: t, run, at: Date.now() };
+  }
 }
 
 // ---------------------------------------------------------------- labels
@@ -168,6 +178,41 @@ function nicheNoun(key) {
   if (/y$/.test(l) && !/(ay|ey|oy)$/.test(l)) return l.slice(0, -1) + "ies";
   if (/(sh|ch|x)$/.test(l)) return l + "es";
   return l + "s";
+}
+
+/** "Restaurant, Cafe +1": a short label for a list of niche keys. */
+function nicheListLabel(keys) {
+  const ks = (keys || []).filter(Boolean);
+  if (!ks.length) return "";
+  const names = ks.slice(0, 2).map(nicheName);
+  return names.join(", ") + (ks.length > 2 ? ` +${ks.length - 2}` : "");
+}
+
+/** Phrase for sentences: "plumbers", "plumbers and electricians", "3 business types". */
+function nichesNoun(keys) {
+  const ks = (keys || []).filter(Boolean);
+  if (ks.length <= 1) return nicheNoun(ks[0]);
+  if (ks.length === 2) return `${nicheNoun(ks[0])} and ${nicheNoun(ks[1])}`;
+  return `${ks.length} business types`;
+}
+
+/** Niche keys of a run row (the server stores them comma-joined). */
+function runNiches(run) {
+  const s = (run && run.summary) || {};
+  if (Array.isArray(s.niches) && s.niches.length) return s.niches;
+  return String((run && run.niche) || "").split(",").map((x) => x.trim()).filter(Boolean);
+}
+
+/** One line naming what a run searched: "Restaurant, Cafe +1 in Milwaukee metro". */
+function runLabel(run) {
+  const s = (run && run.summary) || {};
+  const area = s.region_name || s.area || (run && run.city) || "";
+  return `${nicheListLabel(runNiches(run))}${area ? ` in ${area}` : ""}`;
+}
+
+/** Title for a run in lists: what they typed, unless it was a multi-type search. */
+function runTitle(run) {
+  return runNiches(run).length > 1 || !run.query ? runLabel(run) : run.query;
 }
 
 function fmtPhone(p) {
@@ -267,14 +312,23 @@ const EXAMPLES = [
   "all bakeries in Madison WI",
 ];
 
+const MAX_NICHES = 12;       // the server's limits; shown here so nobody has to guess
+const MAX_COUNTIES = 30;
+
 const search = {
   parsed: null,     // last ParsedQuery from server, with user edits applied
+                    // (niches: [keys], counties: [fips], area_mode: "city"|"counties")
   seq: 0,
   runId: null,
   pollTimer: null,
   tickTimer: null,
   startedAt: 0,
   logCount: 0,
+  starting: false,
+  track: null,      // what the loading screen is showing
+  plan: null,       // last answer from /api/plan
+  planError: "",
+  planSeq: 0,
 };
 
 function initSearch() {
@@ -305,12 +359,17 @@ function initSearch() {
   $("#run-btn").addEventListener("click", startSearch);
   $("#cancel-btn").addEventListener("click", cancelRun);
 
-  $("#f-niche").addEventListener("change", (e) => edit({ niche: e.target.value, niche_known: true }));
+  $("#niche-filter").addEventListener("input", () => { if (search.parsed) renderNicheChips(); });
+  $("#niche-filter").addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && e.target.value) { e.target.value = ""; e.stopPropagation(); renderNicheChips(); }
+  });
+  $("#niche-clear").addEventListener("click", clearNiches);
   $("#f-city").addEventListener("input", (e) => edit({ city: e.target.value }, false));
   $("#f-city").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); startSearch(); } });
   $("#f-phone").addEventListener("change", (e) => edit({ require_phone: e.target.checked }));
   segInit($("#f-website"), (v) => edit({ website: v }));
   segInit($("#f-source"), (v) => edit({ source: v }));
+  segInit($("#f-area-mode"), (v) => { edit({ area_mode: v }); if (v === "counties") ensureCounties(); });
 }
 
 /** Can OpenStreetMap search this business type? Only the built-in types. */
@@ -319,26 +378,45 @@ function nicheHasOsm(key) {
   return !!(n && n.osm);
 }
 
+function hasGoogleKey() { return !!(app.stats && app.stats.google_key); }
+
+/** Will this search go to OpenStreetMap? (Google needs a key.) */
+function usesOsmSource(p) {
+  const source = (p && p.source) || "auto";
+  return source === "osm" || (source === "auto" && !hasGoogleKey());
+}
+
 /** Why the current search can't run, or "" when it can. */
 function blockReason(p) {
   if (!p) return "";
-  const hasKey = !!(app.stats && app.stats.google_key);
   const source = p.source || "auto";
-  if (source === "google" && !hasKey) {
+  if (source === "google" && !hasGoogleKey()) {
     return "Google needs an API key, and none is set. Choose OpenStreetMap (free) or Auto instead.";
   }
-  const usesOsm = source === "osm" || (source === "auto" && !hasKey);
-  if (usesOsm && p.niche && !nicheHasOsm(p.niche)) {
-    return `The free map data can't look for "${p.niche}" yet. Pick one of these business types instead.`;
+  if (usesOsmSource(p)) {
+    const bad = (p.niches || []).filter((k) => !nicheHasOsm(k));
+    if (bad.length === 1) {
+      return `The free map data can't look for "${bad[0]}" yet. Turn it off, or pick one of the other business types.`;
+    }
+    if (bad.length > 1) {
+      return `The free map data can't look for ${bad.map((k) => `"${k}"`).join(", ")} yet. Turn them off to continue.`;
+    }
   }
   return "";
+}
+
+/** The place part of the search is filled in. */
+function hasArea(p) {
+  if (!p) return false;
+  return p.area_mode === "counties" ? (p.counties || []).length > 0 : !!(p.city || "").trim();
 }
 
 function updateButtons() {
   const p = search.parsed;
   const why = blockReason(p);
-  const ready = !!p && !!p.niche && !!(p.city || "").trim() && !search.runId && !why;
+  const ready = !!p && (p.niches || []).length > 0 && hasArea(p) && !search.runId && !why && !search.planError;
   $("#run-btn").disabled = !ready;
+  $("#run-btn").title = search.planError || "";
   const find = $("#find-btn");
   find.disabled = !!why;
   find.title = why || "";
@@ -369,6 +447,27 @@ function segSet(root, value) {
   }
 }
 
+/** Make a server ParsedQuery safe for the UI: list fields always exist. */
+function normParsed(p, prev) {
+  // Older servers put the list of all known types in `niches`; objects there are not keys.
+  const keys = Array.isArray(p.niches) ? p.niches.filter((k) => typeof k === "string" && k) : [];
+  p.niches = keys.length ? keys : (p.niche ? [p.niche] : []);
+  p.niche = p.niches[0] || "";
+  p.counties = Array.isArray(p.counties) ? p.counties.map(String) : [];
+  p.area_mode = p.counties.length ? "counties" : "city";
+  if (p.region_id) {
+    cui.loaded = { id: p.region_id, name: p.region_name || "region", fips: p.counties.slice() };
+  } else if (p.counties.length) {
+    cui.loaded = null;
+  } else if (prev && prev.area_mode === "counties" && prev.counties.length && !(p.city || "").trim()) {
+    // They had picked counties, then typed a new query with no place in it:
+    // keep their map selection instead of making them pick it again.
+    p.counties = prev.counties.slice();
+    p.area_mode = "counties";
+  }
+  return p;
+}
+
 async function parseNow() {
   const text = $("#q").value.trim();
   if (!text) return;
@@ -376,8 +475,9 @@ async function parseNow() {
   try {
     const p = await api("POST", "/api/parse", { q: text });
     if (my !== search.seq) return;       // a newer keystroke won
-    if (Array.isArray(p.niches)) setNiches(p.niches);
-    search.parsed = p;
+    if (Array.isArray(p.niches) && p.niches.length && typeof p.niches[0] === "object") setNiches(p.niches);
+    else if (Array.isArray(p.known_niches)) setNiches(p.known_niches);
+    search.parsed = normParsed(p, search.parsed);
     renderUnderstood();
     updateButtons();
   } catch (e) {
@@ -390,17 +490,95 @@ async function parseNow() {
 function edit(patch, rerender = true) {
   if (!search.parsed) return;
   Object.assign(search.parsed, patch);
-  if ("niche" in patch) {
+  if ("niches" in patch) {
+    search.parsed.niche = search.parsed.niches[0] || "";
     search.parsed.suggestions = [];
     search.parsed.keyword = null;
   }
   // Edits can fix the problems the parser warned about.
   search.parsed.warnings = (search.parsed.warnings || []).filter((w) => {
-    if ("city" in patch && /city/i.test(w)) return false;
-    if ("niche" in patch && /(business|type|niche)/i.test(w)) return false;
+    if (("city" in patch || "counties" in patch || "area_mode" in patch) && /(city|area|place)/i.test(w)) return false;
+    if ("niches" in patch && /(business|type|niche)/i.test(w)) return false;
     return true;
   });
   if (rerender) renderUnderstood(); else renderWarnings();
+}
+
+// ---- business type chips
+
+function toggleNiche(key) {
+  const p = search.parsed;
+  if (!p) return;
+  const on = p.niches.includes(key);
+  if (!on && p.niches.length >= MAX_NICHES) { toast(`Pick at most ${MAX_NICHES} business types. Turn one off first.`, "err"); return; }
+  edit({ niches: on ? p.niches.filter((k) => k !== key) : [...p.niches, key] }, false);
+  renderNicheChips();
+}
+
+function clearNiches() {
+  const p = search.parsed;
+  if (!p || !p.niches.length) return;
+  const prev = p.niches.slice();
+  edit({ niches: [] }, false);
+  renderNicheChips();
+  toast(`Cleared ${plural(prev.length, "business type")}`, "ok", 8000, {
+    label: "Undo", fn: () => { edit({ niches: prev }, false); renderNicheChips(); },
+  });
+}
+
+function renderNicheChips() {
+  const p = search.parsed;
+  if (!p) return;
+  const box = $("#f-niche");
+  const active = document.activeElement;
+  const focusKey = box.contains(active) ? active.dataset.key : null;
+  box.replaceChildren();
+  const selected = new Set(p.niches);
+  const filter = $("#niche-filter").value.trim().toLowerCase();
+  const osm = usesOsmSource(p);
+  const full = p.niches.length >= MAX_NICHES;
+  const items = app.niches.slice().sort((a, b) => (a.label || a.key).localeCompare(b.label || b.key));
+  const custom = p.niches.filter((k) => !app.nicheLabel[k]).map((k) => ({ key: k, label: `${k} (custom, Google only)` }));
+  let shown = 0;
+  for (const n of [...custom, ...items]) {
+    const on = selected.has(n.key);
+    const label = n.label || n.key;
+    if (filter && !on && !label.toLowerCase().includes(filter) && !n.key.toLowerCase().includes(filter)) continue;
+    const noOsm = osm && !nicheHasOsm(n.key);
+    let disabled = false, title = on ? "Click to remove" : "Click to add";
+    if (!on && noOsm) {
+      disabled = true;
+      title = `The free map data can't look for "${label}" yet. ` +
+        (hasGoogleKey() ? "Switch the data source to Google to use it." : "It needs Google, and no API key is set.");
+    } else if (!on && full) {
+      disabled = true;
+      title = `You can pick at most ${MAX_NICHES} business types. Turn one off first.`;
+    } else if (on && noOsm) {
+      title = "The free map data can't search this one. Click to remove it.";
+    }
+    box.append(h("button", {
+      type: "button", class: `fchip${on && noOsm ? " bad" : ""}`, dataset: { key: n.key },
+      "aria-pressed": on ? "true" : "false", disabled: disabled || null, title,
+      onclick: () => toggleNiche(n.key),
+    }, on ? icon("check") : null, label));
+    shown++;
+  }
+  if (!shown) box.append(h("span", { class: "dim" }, `No business type matches “${$("#niche-filter").value.trim()}”.`));
+  $("#niche-count").textContent = p.niches.length ? `${p.niches.length} selected` : "None selected yet";
+  $("#niche-clear").disabled = !p.niches.length;
+  if (focusKey) {
+    const again = $$("button", box).find((b) => b.dataset.key === focusKey);
+    if (again && !again.disabled) again.focus();
+  }
+}
+
+function applyAreaMode() {
+  const p = search.parsed;
+  const mode = p.area_mode === "counties" ? "counties" : "city";
+  segSet($("#f-area-mode"), mode);
+  $("#area-city").hidden = mode !== "city";
+  $("#area-counties").hidden = mode !== "counties";
+  if (mode === "counties") ensureCounties();
 }
 
 function renderUnderstood() {
@@ -409,21 +587,13 @@ function renderUnderstood() {
   // While a search runs its progress owns the stage; a new parsed card waits.
   $("#understood").hidden = !!search.runId;
 
-  const sel = $("#f-niche");
-  sel.replaceChildren();
-  sel.append(h("option", { value: "" }, "Choose a business type…"));
-  const known = app.niches.slice().sort((a, b) => (a.label || a.key).localeCompare(b.label || b.key));
-  if (p.niche && !app.nicheLabel[p.niche]) {
-    sel.append(h("option", { value: p.niche }, `"${p.niche}" (custom, Google only)`));
-  }
-  for (const n of known) sel.append(h("option", { value: n.key }, n.label || n.key));
-  sel.value = p.niche || "";
-
+  renderNicheChips();
   const city = $("#f-city");
   if (document.activeElement !== city) city.value = p.city || "";
+  applyAreaMode();
   segSet($("#f-website"), p.website || "none");
   segSet($("#f-source"), p.source || "auto");
-  const noKey = !(app.stats && app.stats.google_key);
+  const noKey = !hasGoogleKey();
   const g = $("#f-source button[data-v=google]");
   g.disabled = noKey;
   g.title = noKey ? "Needs a Google Places API key (add it to the .env file)" : "";
@@ -434,10 +604,11 @@ function renderUnderstood() {
 
 function renderWarnings() {
   const p = search.parsed;
+  if (!p) return;
   const ul = $("#warnings");
   ul.replaceChildren();
-  $("#fld-niche").classList.toggle("missing", !p.niche);
-  $("#fld-city").classList.toggle("missing", !(p.city || "").trim());
+  $("#fld-niche").classList.toggle("missing", !p.niches.length);
+  $("#fld-area").classList.toggle("missing", !hasArea(p));
   const why = blockReason(p);
   if (why) {
     const li = h("li", null, h("div", { class: "note block" }, icon("alert"), h("div", null, why)));
@@ -447,7 +618,10 @@ function renderWarnings() {
         h("span", { class: "ex-label" }, "Did you mean"),
         ...sug.map((x) => h("button", {
           type: "button", class: "chip",
-          onclick: () => { edit({ niche: x.key, niche_known: true }); },
+          onclick: () => {
+            const keep = p.niches.filter((k) => nicheHasOsm(k));
+            edit({ niches: keep.includes(x.key) ? keep : [...keep, x.key] });
+          },
         }, x.label))));
     }
     ul.append(li);
@@ -456,14 +630,73 @@ function renderWarnings() {
     if (why && /business type I know|OpenStreetMap only covers/i.test(w)) continue;   // said above
     ul.append(h("li", null, h("div", { class: "note" }, icon("warn"), h("div", null, w))));
   }
-  const hasKey = app.stats && app.stats.google_key;
   let cost;
   if (why) cost = "Fix the problem above to run this search.";
   else if (p.source === "google") cost = "Uses Google Places credits (capped by your budget).";
   else if (p.source === "osm") cost = "OpenStreetMap is free. No-website results need a quick manual check.";
-  else cost = hasKey ? "Auto picks Google when your key is set, else OpenStreetMap." : "Free: uses OpenStreetMap (no Google key set).";
+  else cost = hasGoogleKey() ? "Auto picks Google when your key is set, else OpenStreetMap." : "Free: uses OpenStreetMap (no Google key set).";
   $("#cost-note").textContent = cost;
+  if (why || !p.niches.length || !hasArea(p) || search.runId) {
+    search.planSeq++; search.plan = null; search.planError = "";
+    renderPlan();
+  } else {
+    search.planError = "";        // re-checked below; the server has the last word either way
+    schedulePlan();
+  }
   updateButtons();
+}
+
+// ---- plan preview ("3 types x 4 counties -> 4 map searches, about 30s-2 min")
+
+function fmtEst(sec) {
+  const s = Math.max(1, Math.round(sec));
+  return s < 90 ? `${s}s` : `${Math.round(s / 60)} min`;
+}
+
+const schedulePlan = debounce(runPlan, 300);
+
+async function runPlan() {
+  const p = search.parsed;
+  if (!p || search.runId || !p.niches.length || !hasArea(p) || blockReason(p)) return;
+  const my = ++search.planSeq;
+  try {
+    const plan = await api("POST", "/api/plan", searchBody());
+    if (my !== search.planSeq) return;
+    search.plan = plan; search.planError = "";
+  } catch (e) {
+    if (my !== search.planSeq) return;
+    search.plan = null;
+    search.planError = e.status === 0 ? "" : e.message;
+  }
+  renderPlan();
+  updateButtons();
+}
+
+function renderPlan() {
+  const el = $("#plan-note");
+  const p = search.parsed;
+  const pl = search.plan;
+  el.className = "plan";
+  if (search.planError) {
+    el.hidden = false;
+    el.classList.add("warn");
+    el.replaceChildren(icon("warn"), h("span", null, search.planError));
+    return;
+  }
+  if (!pl || !p) { el.hidden = true; el.replaceChildren(); return; }
+  const nTypes = (pl.niches || p.niches || []).length;
+  const areas = pl.areas || [];
+  const q = pl.queries ?? 1;
+  const where = p.area_mode === "counties"
+    ? `${plural(nTypes, "type")} × ${plural(areas.length || p.counties.length, "county", "counties")}`
+    : `${plural(nTypes, "type")} in ${areas[0] || p.city}`;
+  const unit = pl.source === "google" ? "Google search" : "map search";
+  const lo = pl.est_seconds_low, hi = pl.est_seconds_high;
+  let est = "";
+  if (lo || hi) est = lo && hi && fmtEst(lo) !== fmtEst(hi) ? `, about ${fmtEst(lo)}–${fmtEst(hi)}` : `, about ${fmtEst(hi || lo)}`;
+  const text = `${where} → ${pl.source === "google" ? "up to " : ""}${plural(q, unit, unit === "map search" ? "map searches" : "Google searches")}${est}`;
+  el.hidden = false;
+  el.replaceChildren(icon("clock"), h("span", null, text));
 }
 
 function searchBody() {
@@ -471,9 +704,15 @@ function searchBody() {
   const body = { q: $("#q").value.trim() };
   if (p) {
     Object.assign(body, {
-      niche: p.niche || "", city: (p.city || "").trim(), website: p.website || "none",
+      niches: p.niches.slice(), website: p.website || "none",
       require_phone: !!p.require_phone, source: p.source || "auto",
     });
+    if (p.area_mode === "counties") {
+      body.counties = p.counties.slice();
+      if (regionUnchanged()) body.region_id = cui.loaded.id;
+    } else {
+      body.city = (p.city || "").trim();
+    }
   }
   return body;
 }
@@ -483,54 +722,175 @@ function setCompact(on) {
   if (on) $("#understood").hidden = true;
 }
 
+/** "Searching 4 counties for 3 business types" */
+function trackTitle(p) {
+  const area = p.area_mode === "counties"
+    ? `${plural(p.counties.length, "county", "counties")}${regionUnchanged() ? ` (${cui.loaded.name})` : ""}`
+    : (p.city || "").trim();
+  return `Searching ${area} for ${p.niches.length > 1 ? plural(p.niches.length, "business type") : nicheNoun(p.niches[0])}…`;
+}
+
 async function startSearch() {
-  if (search.runId) { toast("A search is already running. It'll finish in a moment.", "info"); return; }
+  if (search.runId || search.starting) { toast("A search is already running. It'll finish in a moment.", "info"); return; }
   const text = $("#q").value.trim();
   if (!text && !search.parsed) { $("#q").focus(); toast("Type what you're looking for first.", "info"); return; }
-  if (!search.parsed || search.seq && $("#parsing").hidden === false) await parseNow();
-  const p = search.parsed;
-  if (!p) return;
-  if (!p.niche) { toast("Pick a business type first.", "err"); $("#f-niche").focus(); return; }
-  if (!(p.city || "").trim()) { toast("Add a city first.", "err"); $("#f-city").focus(); return; }
-
-  const why = blockReason(p);
-  if (why) { toast(why, "err", 6000); return; }
-
-  // Remember what the parser said it couldn't filter on, for the summary.
-  search.note = p.keyword ? { keyword: p.keyword,
-    text: (p.warnings || []).find((w) => w.toLowerCase().includes(String(p.keyword).toLowerCase())) || "" } : null;
-  $("#find-btn").disabled = true;
-  $("#run-btn").disabled = true;
+  search.starting = true;
   try {
-    const r = await api("POST", "/api/search", searchBody());
-    beginTracking(r.run_id, `Searching ${p.city} for ${nicheNoun(p.niche)}…`);
-  } catch (e) {
-    if (e.data && Array.isArray(e.data.suggestions)) p.suggestions = e.data.suggestions;
-    renderWarnings();
-    toast(e.message, "err", 6000);
+    if (!search.parsed || search.seq && $("#parsing").hidden === false) await parseNow();
+    const p = search.parsed;
+    if (!p) return;
+    if (!p.niches.length) { toast("Pick at least one business type first.", "err"); $("#niche-filter").focus(); return; }
+    if (!hasArea(p)) {
+      if (p.area_mode === "counties") toast("Click at least one county on the map first.", "err");
+      else { toast("Add a city first.", "err"); $("#f-city").focus(); }
+      return;
+    }
+    if (search.planError) { toast(search.planError, "err", 6000); return; }
+
+    const why = blockReason(p);
+    if (why) { toast(why, "err", 6000); return; }
+
+    // Remember what the parser said it couldn't filter on, for the summary.
+    search.note = p.keyword ? { keyword: p.keyword,
+      text: (p.warnings || []).find((w) => w.toLowerCase().includes(String(p.keyword).toLowerCase())) || "" } : null;
+    $("#find-btn").disabled = true;
+    $("#run-btn").disabled = true;
+    try {
+      const body = searchBody();
+      const r = await api("POST", "/api/search", body);
+      beginTracking(r.run_id, {
+        title: trackTitle(p), counties: body.counties || [], niches: p.niches.slice(),
+        queries: (search.plan && search.plan.queries) || 1,
+      });
+    } catch (e) {
+      if (e.data && Array.isArray(e.data.suggestions)) p.suggestions = e.data.suggestions;
+      renderWarnings();
+      toast(e.message, "err", 6000);
+    }
+  } finally {
+    search.starting = false;
   }
 }
 
-function beginTracking(runId, title) {
+// ---- loading screen
+
+function beginTracking(runId, info = {}) {
   search.runId = runId;
   search.startedAt = Date.now();
   search.logCount = 0;
+  search.track = { counties: info.counties || [], niches: info.niches || [], pm: null, lastProgress: null, queries: info.queries || 1 };
   $("#summary").hidden = true;
   setCompact(true);
   $("#cancel-btn").disabled = false;
   $("#cancel-btn").textContent = "Cancel";
   $("#progress").hidden = false;
-  $("#progress-title").textContent = title || "Searching…";
+  $("#progress-title").textContent = info.title || "Searching…";
   $("#log").replaceChildren();
+  $("#p-details").open = false;
   $("#elapsed").textContent = "0s";
+  $("#p-hint").textContent = search.track.queries > 1
+    ? "Big searches run one map query at a time, politely. You can use other pages meanwhile; you'll be told when it's done."
+    : "This can take up to a minute for big cities.";
+  updateProgress({ progress: null });
+  $("#p-map").hidden = !search.track.counties.length;
+  $("#p-map-box").replaceChildren();
+  if (search.track.counties.length) buildProgressMap();
   $("#nav-live").hidden = false;
   updateButtons();
   clearInterval(search.tickTimer);
   search.tickTimer = setInterval(() => {
     const s = Math.round((Date.now() - search.startedAt) / 1000);
     $("#elapsed").textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+    renderEta();
   }, 500);
   poll();
+}
+
+function renderEta() {
+  const pr = search.track && search.track.lastProgress;
+  const el = $("#p-eta");
+  // Only after one query has finished: before that there's nothing to average.
+  if (!pr || !pr.total || !(pr.done >= 1) || pr.done >= pr.total) { el.textContent = ""; return; }
+  const per = (Date.now() - search.startedAt) / pr.done;
+  const left = Math.max(1, Math.round((per * (pr.total - pr.done)) / 1000));
+  el.textContent = `about ${left < 60 ? `${left}s` : `${Math.round(left / 60)} min`} left`;
+}
+
+function updateProgress(run) {
+  const pr = run.progress && run.progress.total > 0 ? run.progress : null;
+  const fill = $("#pbar-fill"), bar = $("#pbar");
+  if (search.track) search.track.lastProgress = pr;
+  if (pr) {
+    const done = Math.max(0, Math.min(pr.done || 0, pr.total));
+    const pct = Math.round((done / pr.total) * 100);
+    fill.classList.remove("indet");
+    fill.style.width = `${pct}%`;
+    bar.setAttribute("aria-valuenow", String(pct));
+    $("#p-step").textContent = done >= pr.total ? "Finishing up" : `Search ${done + 1} of ${pr.total}`;
+    $("#p-pct").textContent = `${pct}%`;
+    $("#p-now").textContent = pr.current && done < pr.total ? `Now: ${pr.current}` : "";
+    $("#p-found").textContent = pr.found !== undefined && pr.found !== null
+      ? `${plural(pr.found, "business", "businesses")} found so far` : "";
+  } else {
+    // City searches and older servers send no progress: show a moving bar.
+    fill.classList.add("indet");
+    fill.style.width = "";
+    bar.removeAttribute("aria-valuenow");
+    $("#p-step").textContent = "Searching…";
+    $("#p-pct").textContent = "";
+    $("#p-now").textContent = "";
+    $("#p-found").textContent = "";
+  }
+  renderEta();
+  updateProgressMap(run, pr);
+}
+
+/** Lowercase key for matching a progress label to a county: drops the
+ * " (part 2 of 3)" tail and "County"/"Parish"/"Borough" but keeps the state. */
+function labelKey(text) {
+  return String(text || "").toLowerCase()
+    .replace(/\s*\(part \d+ of \d+\)\s*$/, "")
+    .replace(/\s+(county|parish|borough)(?=,|$)/, "")
+    .replace(/\s+/g, " ").trim();
+}
+
+function buildProgressMap() {
+  const tr = search.track;
+  const fips = tr.counties.slice();
+  loadGeo().then(() => {
+    if (search.track !== tr) return;
+    const { svg, paths } = mapSvg(fips, { titles: true });
+    $("#p-map-box").replaceChildren(svg);
+    tr.pm = paths;
+    updateProgressMap(tr.lastRun || { progress: tr.lastProgress }, tr.lastProgress);
+  }).catch(() => { $("#p-map").hidden = true; });
+}
+
+function updateProgressMap(run, pr) {
+  const tr = search.track;
+  if (!tr) return;
+  tr.lastRun = run;
+  if (!tr.pm) return;
+  const fips = tr.counties;
+  const cur = pr && pr.current ? labelKey(pr.current) : "";
+  let curIdx = cur ? fips.findIndex((f) => labelKey(countyName(f)) === cur) : -1;
+  const finished = !!pr && pr.done >= pr.total;
+  const failedKeys = new Set(((run.summary && run.summary.failed_areas) || []).map(labelKey));
+  for (const line of run.log || []) {
+    if (/(couldn.t|could not|skipp|failed|gave up)/i.test(line)) {
+      const l = line.toLowerCase();
+      for (const f of fips) if (l.includes(countyName(f).toLowerCase())) failedKeys.add(labelKey(countyName(f)));
+    }
+  }
+  fips.forEach((f, i) => {
+    const el = tr.pm.get(f);
+    if (!el) return;
+    let cls = "pm-wait";
+    if (failedKeys.has(labelKey(countyName(f)))) cls = "pm-fail";
+    else if (finished || (curIdx >= 0 && i < curIdx)) cls = "pm-done";
+    else if (i === curIdx) cls = "pm-now";
+    el.setAttribute("class", cls);
+  });
 }
 
 async function poll() {
@@ -550,6 +910,7 @@ async function poll() {
   for (let i = search.logCount; i < lines.length; i++) log.append(h("li", null, lines[i]));
   if (lines.length !== search.logCount) log.scrollTop = log.scrollHeight;
   search.logCount = lines.length;
+  if (run.status === "running") updateProgress(run);
 
   if (run.status === "running") {
     search.pollTimer = setTimeout(poll, 600);
@@ -577,6 +938,7 @@ async function cancelRun() {
 async function finishTracking(run) {
   clearInterval(search.tickTimer);
   search.runId = null;
+  search.track = null;
   $("#nav-live").hidden = true;
   $("#progress").hidden = true;
   await refreshStats();
@@ -662,7 +1024,8 @@ async function renderSummary(run) {
 
   const area = s.area || run.city || "";
   const source = s.source || run.source;
-  const what = nicheNoun(run.niche);
+  const what = nichesNoun(runNiches(run));
+  const skipped = Array.isArray(s.failed_areas) ? s.failed_areas : [];
   const tiles = [
     ["Found", s.found ?? run.found, false],
     ["New to you", s.new ?? run.new, false],
@@ -682,6 +1045,7 @@ async function renderSummary(run) {
         h("h2", null, title),
         h("div", { class: "sub" },
           `${what ? what[0].toUpperCase() + what.slice(1) : "Businesses"} in ${area}` +
+          (Array.isArray(s.areas) && s.areas.length > 1 && s.queries ? ` · ${plural(s.queries, "map search", "map searches")}` : "") +
           ` · ${SOURCE_LABEL[source] || source || ""}` +
           (run.started_at && run.finished_at ? ` · ${duration(run.started_at, run.finished_at)}` : "")))),
     h("div", { class: "stats" }, ...tiles.map(([k, v, hl]) =>
@@ -703,7 +1067,13 @@ async function renderSummary(run) {
     box.append(h("div", { class: "note info", style: "margin-top:8px" }, icon("info"),
       h("div", null, search.note.text || `I can't filter by "${kw}" yet, so this searched all ${what}.`)));
   }
-  if (s.note && source !== "osm") box.append(h("div", { class: "note info", style: "margin-top:8px" }, icon("info"), h("div", null, s.note)));
+  if (skipped.length) {
+    box.append(h("div", { class: "note", style: "margin-top:8px" }, icon("warn"),
+      h("div", null, h("b", null, `${plural(skipped.length, "area was", "areas were")} skipped. `),
+        s.note || `${skipped.join(", ")} didn't answer. Run the search again later to fill them in.`)));
+  } else if (s.note && source !== "osm") {
+    box.append(h("div", { class: "note info", style: "margin-top:8px" }, icon("info"), h("div", null, s.note)));
+  }
   if (!nothing && source === "osm" && (run.website || "none") !== "has") {
     box.append(h("div", { class: "note", style: "margin-top:8px" }, icon("warn"),
       h("div", null, h("b", null, "These are unverified. "),
@@ -755,10 +1125,11 @@ async function loadRecent() {
   for (const r of done) {
     list.append(h("button", {
       type: "button", class: "recent-item",
-      onclick: () => (r.status === "done" ? go("results", runFilters(r)) : (($("#q").value = r.query || ""), parseNow())),
+      title: runLabel(r),
+      onclick: () => (r.status === "done" ? go("results", runFilters(r)) : (($("#q").value = r.query || runLabel(r)), parseNow())),
     },
       icon(r.status === "error" ? "alert" : "history"),
-      h("span", { class: "q" }, r.query || `${nicheName(r.niche)} in ${r.city}`),
+      h("span", { class: "q" }, runTitle(r)),
       h("span", { class: "meta" }, r.status === "error" ? "failed" : `${fmtInt(r.qualified ?? 0)} leads · ${timeAgo(r.started_at)}`)));
   }
 }
@@ -771,6 +1142,562 @@ pages.search = {
     if (changed && !search.runId && $("#summary").hidden) $("#q").focus();
   },
 };
+
+// ================================================================= COUNTY MAP
+// The map is drawn as SVG from /static/counties-10m.json (US Census boundaries
+// via us-atlas, TopoJSON). No tiles, no libraries, nothing leaves this computer.
+
+const STATE_ABBR = {
+  "01": "AL", "02": "AK", "04": "AZ", "05": "AR", "06": "CA", "08": "CO", "09": "CT", "10": "DE",
+  "11": "DC", "12": "FL", "13": "GA", "15": "HI", "16": "ID", "17": "IL", "18": "IN", "19": "IA",
+  "20": "KS", "21": "KY", "22": "LA", "23": "ME", "24": "MD", "25": "MA", "26": "MI", "27": "MN",
+  "28": "MS", "29": "MO", "30": "MT", "31": "NE", "32": "NV", "33": "NH", "34": "NJ", "35": "NM",
+  "36": "NY", "37": "NC", "38": "ND", "39": "OH", "40": "OK", "41": "OR", "42": "PA", "44": "RI",
+  "45": "SC", "46": "SD", "47": "TN", "48": "TX", "49": "UT", "50": "VT", "51": "VA", "53": "WA",
+  "54": "WV", "55": "WI", "56": "WY", "60": "AS", "66": "GU", "69": "MP", "72": "PR", "78": "VI",
+};
+const ABBR_STATE = Object.fromEntries(Object.entries(STATE_ABBR).map(([f, a]) => [a, f]));
+
+const geo = {
+  promise: null,
+  ready: false,
+  arcs: null,
+  counties: new Map(),     // fips -> {fips, name, st, display, geom}
+  byState: new Map(),      // "55" -> [county...] sorted by name
+  states: [],              // [{fips, abbr, name}] sorted by name
+  names: new Map(),        // fips -> display, remembered from saved regions
+  shapes: new Map(),       // fips -> {polys, bbox}
+};
+
+/** "Milwaukee County, WI": same rules the server uses for its labels. */
+function countyDisplay(name, fips) {
+  const st = fips.slice(0, 2), ab = STATE_ABBR[st] || "";
+  if (st === "11") return "District of Columbia";
+  let n = name;
+  if (st === "22") { if (!/Parish$/.test(n)) n += " Parish"; }
+  else if (st !== "02") {
+    const part = +fips.slice(2);
+    if ((st === "51" && part >= 510) || ["24510", "29510", "32510"].includes(fips)) {
+      if (!/ city$/i.test(n)) n += " city";
+    } else if (!/(County|Parish|Borough)$/.test(n)) n += " County";
+  }
+  return ab ? `${n}, ${ab}` : n;
+}
+
+/** A county's readable name, even before the map file has loaded. */
+function countyName(fips) {
+  const c = geo.counties.get(fips);
+  return (c && c.display) || geo.names.get(fips) || `County ${fips}`;
+}
+
+function loadGeo() {
+  if (geo.promise) return geo.promise;
+  geo.promise = (async () => {
+    const res = await fetch("/static/counties-10m.json");
+    if (!res.ok) throw new Error(`The county map didn't load (${res.status}).`);
+    const topo = await res.json();
+    const [sx, sy] = topo.transform.scale, [tx, ty] = topo.transform.translate;
+    geo.arcs = topo.arcs.map((arc) => {
+      let x = 0, y = 0;
+      return arc.map(([dx, dy]) => { x += dx; y += dy; return [x * sx + tx, y * sy + ty]; });
+    });
+    for (const g of topo.objects.counties.geometries) {
+      const fips = String(g.id).padStart(5, "0");
+      const st = fips.slice(0, 2);
+      const name = (g.properties && g.properties.name) || fips;
+      geo.counties.set(fips, { fips, name, st, display: countyDisplay(name, fips), geom: g });
+      if (!geo.byState.has(st)) geo.byState.set(st, []);
+      geo.byState.get(st).push(geo.counties.get(fips));
+    }
+    for (const list of geo.byState.values()) list.sort((a, b) => a.name.localeCompare(b.name));
+    geo.states = topo.objects.states.geometries
+      .map((g) => ({ fips: String(g.id).padStart(2, "0"), name: g.properties.name, abbr: STATE_ABBR[String(g.id).padStart(2, "0")] || "" }))
+      .filter((s) => geo.byState.has(s.fips))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    geo.ready = true;
+  })().catch((e) => { geo.promise = null; throw e; });
+  return geo.promise;
+}
+
+function arcPoints(i) { return i >= 0 ? geo.arcs[i] : geo.arcs[~i].slice().reverse(); }
+
+function ringFrom(idxs) {
+  const pts = [];
+  idxs.forEach((i, k) => {
+    const a = arcPoints(i);
+    for (let j = k ? 1 : 0; j < a.length; j++) pts.push(a[j]);   // arcs share end points
+  });
+  return pts;
+}
+
+/** Polygons of a county as [lon, lat] rings. Alaska's far-west islands are
+ * moved by -360 degrees so the state doesn't stretch across the whole world. */
+function countyShape(fips) {
+  let s = geo.shapes.get(fips);
+  if (s) return s;
+  const g = geo.counties.get(fips).geom;
+  const raw = g.type === "Polygon" ? [g.arcs] : g.type === "MultiPolygon" ? g.arcs : [];
+  const ak = fips.startsWith("02");
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const polys = raw.map((poly) => poly.map((ring) => {
+    const pts = ringFrom(ring);
+    for (const p of pts) {
+      if (ak && p[0] > 0) p[0] -= 360;
+      if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0];
+      if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
+    }
+    return pts;
+  }));
+  s = { polys, bbox: [x0, y0, x1, y1] };
+  geo.shapes.set(fips, s);
+  return s;
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+/** Draw counties as an SVG. x = lon * cos(mid latitude), y = -lat, so the
+ * shape isn't squashed. Returns { svg, paths: Map(fips -> <path>), centers }. */
+function mapSvg(fipsList, { interactive = false, titles = false } = {}) {
+  const shapes = fipsList.filter((f) => geo.counties.has(f)).map((f) => [f, countyShape(f)]);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [, s] of shapes) {
+    x0 = Math.min(x0, s.bbox[0]); y0 = Math.min(y0, s.bbox[1]);
+    x1 = Math.max(x1, s.bbox[2]); y1 = Math.max(y1, s.bbox[3]);
+  }
+  if (!shapes.length) { x0 = y0 = 0; x1 = y1 = 1; }
+  const k = Math.cos((((y0 + y1) / 2) * Math.PI) / 180);
+  const w = Math.max((x1 - x0) * k, 0.01), hgt = Math.max(y1 - y0, 0.01), pad = Math.max(w, hgt) * 0.02;
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", `${(x0 * k - pad).toFixed(3)} ${(-y1 - pad).toFixed(3)} ${(w + 2 * pad).toFixed(3)} ${(hgt + 2 * pad).toFixed(3)}`);
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+  if (!interactive) svg.setAttribute("role", "img");
+  const paths = new Map(), centers = new Map();
+  for (const [fips, s] of shapes) {
+    let d = "";
+    for (const poly of s.polys) {
+      for (const ring of poly) {
+        ring.forEach(([lo, la], i) => { d += `${i ? "L" : "M"}${(lo * k).toFixed(3)},${(-la).toFixed(3)}`; });
+        d += "Z";
+      }
+    }
+    const p = document.createElementNS(SVG_NS, "path");
+    p.setAttribute("d", d);
+    p.setAttribute("fill-rule", "evenodd");
+    p.dataset.fips = fips;
+    if (titles) {
+      const t = document.createElementNS(SVG_NS, "title");
+      t.textContent = countyName(fips);
+      p.append(t);
+    }
+    svg.append(p);
+    paths.set(fips, p);
+    centers.set(fips, { x: ((s.bbox[0] + s.bbox[2]) / 2) * k, y: -((s.bbox[1] + s.bbox[3]) / 2) });
+  }
+  if (!interactive) svg.setAttribute("aria-label", "Map of the counties being searched");
+  return { svg, paths, centers };
+}
+
+// ---- the picker UI
+
+const cui = {
+  built: false,
+  state: "",             // state fips shown on the map
+  paths: new Map(), centers: new Map(),
+  loaded: null,          // saved region the selection came from: {id, name, fips}
+  regions: [], regionsLoaded: false, regionsError: "",
+  rove: null,
+};
+
+function sel() { return (search.parsed && search.parsed.counties) || []; }
+function sameSet(a, b) { return a.length === b.length && a.every((x) => b.includes(x)); }
+/** The selection is exactly the loaded saved region (so region_id can be sent). */
+function regionUnchanged() { return !!cui.loaded && sameSet(sel(), cui.loaded.fips); }
+
+function ensureCounties() {
+  if (!cui.built) buildCountyPanel();
+  if (!cui.regionsLoaded) loadRegions();
+  if (geo.ready) {
+    if (!cui.svg) showState(defaultState());
+    refreshCounties();
+    return;
+  }
+  if (cui.loading) return;
+  cui.loading = true;
+  showMapMessage("loading");
+  loadGeo().then(() => {
+    cui.loading = false;
+    fillStateSelect();
+    showState(defaultState());
+    refreshCounties();
+  }).catch((e) => { cui.loading = false; showMapMessage("error", e.message); });
+}
+
+function defaultState() {
+  const first = sel()[0];
+  if (first) return first.slice(0, 2);
+  const m = /(?:,|\s)\s*([A-Za-z]{2})\.?\s*$/.exec((search.parsed && search.parsed.city) || "");
+  const f = m && ABBR_STATE[m[1].toUpperCase()];
+  return f && geo.byState.has(f) ? f : "55";
+}
+
+function showMapMessage(kind, msg) {
+  const box = cui.mapBox;
+  cui.svg = null;
+  if (kind === "loading") {
+    box.replaceChildren(h("div", { class: "cmap-msg" }, h("div", { class: "spinner", "aria-hidden": "true" }), "Loading the county map…"), cui.tip);
+  } else {
+    box.replaceChildren(h("div", { class: "cmap-msg err" }, icon("alert"), h("span", null, msg || "The county map didn't load."),
+      h("button", { type: "button", class: "btn btn-sm", onclick: ensureCounties }, icon("refresh"), "Try again")), cui.tip);
+  }
+}
+
+function buildCountyPanel() {
+  cui.built = true;
+  const root = $("#area-counties");
+  cui.stateSel = h("select", { class: "select", id: "c-state", "aria-label": "State shown on the map" });
+  cui.find = h("input", { class: "input", id: "c-find", type: "text", list: "c-list", autocomplete: "off",
+                          spellcheck: "false", placeholder: "Find a county…", "aria-label": "Find a county by name" });
+  cui.datalist = h("datalist", { id: "c-list" });
+  cui.tip = h("div", { class: "cmap-tip", role: "presentation", hidden: true });
+  cui.mapBox = h("div", { class: "cmap" }, cui.tip);
+  cui.count = h("span", { class: "selcount", "aria-live": "polite" });
+  cui.clearBtn = h("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: clearCounties }, "Clear all");
+  cui.chips = h("div", { class: "chips", role: "group", "aria-label": "Selected counties" });
+  cui.regionNote = h("span", { class: "dim region-note" });
+  cui.regionList = h("div", { class: "chips", role: "group", "aria-label": "Saved regions" });
+  cui.saveBtn = h("button", { type: "button", class: "btn btn-sm", onclick: openSaveForm }, icon("map"), "Save as region…");
+  cui.updateBtn = h("button", { type: "button", class: "btn btn-sm", onclick: updateRegion }, icon("refresh"), "Update region");
+  cui.nameInput = h("input", { class: "input input-sm", type: "text", maxlength: "60", placeholder: "Name this region, e.g. Milwaukee metro",
+                               "aria-label": "Region name", autocomplete: "off", spellcheck: "false" });
+  cui.saveForm = h("div", { class: "save-form", hidden: true },
+    cui.nameInput,
+    h("button", { type: "button", class: "btn btn-primary btn-sm", onclick: doSaveRegion }, "Save"),
+    h("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: closeSaveForm }, "Cancel"));
+
+  root.replaceChildren(
+    h("div", { class: "ctools" }, cui.stateSel, cui.find, cui.datalist,
+      h("span", { class: "dim hint-line" }, "Click counties to add or remove them. Shift-click only adds.")),
+    cui.mapBox,
+    h("div", { class: "csel" },
+      h("div", { class: "field-head" }, cui.count, cui.regionNote, h("span", { class: "spacer" }), cui.clearBtn),
+      cui.chips),
+    h("div", { class: "cregions" },
+      h("div", { class: "field-head" }, h("span", { class: "label" }, "Saved regions"), h("span", { class: "spacer" }), cui.updateBtn, cui.saveBtn),
+      cui.saveForm,
+      cui.regionList));
+
+  cui.stateSel.addEventListener("change", () => showState(cui.stateSel.value));
+  const addTyped = () => {
+    const v = cui.find.value.trim().toLowerCase();
+    if (!v) return;
+    const list = geo.byState.get(cui.state) || [];
+    let hit = list.filter((c) => c.display.toLowerCase() === v);
+    if (!hit.length) hit = list.filter((c) => c.name.toLowerCase() === v || c.display.toLowerCase().startsWith(v));
+    if (hit.length === 1) {
+      cui.find.value = "";
+      if (!sel().includes(hit[0].fips)) toggleCounty(hit[0].fips, true);
+      else toast(`${hit[0].display} is already selected.`, "info");
+      flashCounty(hit[0].fips);
+    } else if (!hit.length) {
+      toast(`No county called “${cui.find.value.trim()}” in ${stateName(cui.state)}. Pick another state, or check the spelling.`, "err");
+    } else {
+      toast(`${hit.length} counties start with “${cui.find.value.trim()}”. Keep typing to narrow it down.`, "info");
+    }
+  };
+  cui.find.addEventListener("change", addTyped);
+  cui.find.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); addTyped(); } });
+  cui.nameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); doSaveRegion(); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSaveForm(); cui.saveBtn.focus(); }
+  });
+
+  // map interaction: one set of listeners for every county
+  const box = cui.mapBox;
+  const target = (e) => e.target.closest && e.target.closest("path[data-fips]");
+  box.addEventListener("click", (e) => { const p = target(e); if (p) toggleCounty(p.dataset.fips, e.shiftKey); });
+  box.addEventListener("pointermove", (e) => { const p = target(e); if (p) showTip(p, e.clientX, e.clientY); else hideTip(); });
+  box.addEventListener("pointerleave", hideTip);
+  box.addEventListener("focusin", (e) => { const p = target(e); if (p) showTip(p); });
+  box.addEventListener("focusout", hideTip);
+  box.addEventListener("keydown", (e) => {
+    const p = target(e);
+    if (!p) return;
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); toggleCounty(p.dataset.fips, e.shiftKey); }
+    else if (e.key.startsWith("Arrow")) { e.preventDefault(); moveFocus(p, e.key); }
+    else if (e.key === "Escape") hideTip();
+  });
+}
+
+function stateName(fips) { const s = geo.states.find((x) => x.fips === fips); return s ? s.name : "this state"; }
+
+function fillStateSelect() {
+  const cur = cui.state || cui.stateSel.value;
+  const n = {};
+  for (const f of sel()) { const st = f.slice(0, 2); n[st] = (n[st] || 0) + 1; }
+  cui.stateSel.replaceChildren(...geo.states.map((s) =>
+    h("option", { value: s.fips }, `${s.name}${n[s.fips] ? ` (${n[s.fips]} selected)` : ""}`)));
+  cui.stateSel.value = cur;
+}
+
+function showState(st) {
+  if (!geo.byState.has(st)) st = "55";
+  cui.state = st;
+  const list = geo.byState.get(st) || [];
+  const { svg, paths, centers } = mapSvg(list.map((c) => c.fips), { interactive: true });
+  svg.setAttribute("role", "group");
+  svg.setAttribute("aria-label", `${stateName(st)} counties`);
+  cui.paths = paths; cui.centers = centers; cui.svg = svg;
+  const mine = sel().find((f) => f.startsWith(st));
+  for (const [fips, p] of paths) {
+    p.setAttribute("role", "button");
+    p.setAttribute("aria-label", countyName(fips));
+    p.setAttribute("aria-pressed", "false");
+    p.setAttribute("tabindex", "-1");
+  }
+  // Arrow keys move between counties, so only one is a Tab stop (not 254).
+  const start = paths.get(mine) || paths.values().next().value;
+  if (start) { start.setAttribute("tabindex", "0"); cui.rove = start; }
+  cui.mapBox.replaceChildren(svg, cui.tip);
+  cui.datalist.replaceChildren(...list.map((c) => h("option", { value: c.display })));
+  fillStateSelect();
+  refreshMapSel();
+}
+
+function refreshMapSel() {
+  const on = new Set(sel());
+  for (const [fips, p] of cui.paths) {
+    const s = on.has(fips);
+    p.setAttribute("aria-pressed", s ? "true" : "false");
+    p.classList.toggle("sel", s);
+  }
+}
+
+function flashCounty(fips) {
+  const st = fips.slice(0, 2);
+  if (st !== cui.state) showState(st);
+  const p = cui.paths.get(fips);
+  if (!p) return;
+  p.classList.add("flash");
+  setTimeout(() => p.classList.remove("flash"), 900);
+}
+
+function showTip(p, x, y) {
+  const fips = p.dataset.fips;
+  const on = sel().includes(fips);
+  cui.tip.textContent = `${countyName(fips)}${on ? " · selected" : ""}`;
+  cui.tip.hidden = false;
+  const box = cui.mapBox.getBoundingClientRect();
+  if (x === undefined) {
+    const b = p.getBoundingClientRect();
+    x = b.left + b.width / 2; y = b.top + b.height / 2;
+  }
+  const w = cui.tip.offsetWidth;
+  const left = Math.min(Math.max(x - box.left, w / 2 + 4), box.width - w / 2 - 4);
+  cui.tip.style.left = `${left}px`;
+  cui.tip.style.top = `${Math.max(y - box.top - 12, 20)}px`;
+}
+function hideTip() { if (cui.tip) cui.tip.hidden = true; }
+
+function moveFocus(from, key) {
+  const a = cui.centers.get(from.dataset.fips);
+  let best = null, bd = Infinity;
+  for (const [f, c] of cui.centers) {
+    if (f === from.dataset.fips) continue;
+    const dx = c.x - a.x, dy = c.y - a.y;
+    const along = key === "ArrowRight" ? dx : key === "ArrowLeft" ? -dx : key === "ArrowDown" ? dy : -dy;
+    if (along <= 0) continue;
+    const across = key === "ArrowLeft" || key === "ArrowRight" ? Math.abs(dy) : Math.abs(dx);
+    const d = along + 2 * across;
+    if (d < bd) { bd = d; best = f; }
+  }
+  if (!best) return;
+  const next = cui.paths.get(best);
+  if (cui.rove) cui.rove.setAttribute("tabindex", "-1");
+  next.setAttribute("tabindex", "0");
+  cui.rove = next;
+  next.focus();
+}
+
+// ---- selection
+
+/** The only way the selection changes, so the map, chips, count and the
+ * search itself always agree. */
+function setSel(list) {
+  edit({ counties: list }, false);     // updates warnings, plan and Run button
+  refreshCounties();
+}
+
+function refreshCounties() {
+  if (!cui.built) return;
+  const list = sel();
+  refreshMapSel();
+  if (geo.ready) fillStateSelect();
+  cui.chips.replaceChildren();
+  if (!list.length) {
+    cui.chips.append(h("span", { class: "dim" }, "Nothing selected yet. Click counties on the map, or pick a saved region."));
+  }
+  for (const f of list) {
+    cui.chips.append(h("button", {
+      type: "button", class: "fchip", "aria-pressed": "true", title: "Click to remove (you can undo)",
+      "aria-label": `Remove ${countyName(f)}`, onclick: () => removeCounty(f),
+    }, countyName(f), icon("x")));
+  }
+  cui.count.textContent = list.length ? `${list.length} of ${MAX_COUNTIES} counties selected` : "No counties selected";
+  cui.clearBtn.disabled = !list.length;
+  const l = cui.loaded;
+  cui.regionNote.textContent = l ? (regionUnchanged() ? `· region “${l.name}”` : `· started from “${l.name}” (changed)`) : "";
+  cui.saveBtn.disabled = !list.length;
+  cui.saveBtn.title = list.length ? "" : "Select at least one county first";
+  cui.updateBtn.hidden = !(l && !regionUnchanged() && list.length);
+  cui.updateBtn.textContent = l ? `Update “${l.name}”` : "Update region";
+  renderRegions();
+}
+
+function toggleCounty(fips, addOnly) {
+  const cur = sel();
+  if (cur.includes(fips)) {
+    if (!addOnly) setSel(cur.filter((x) => x !== fips));
+    return;
+  }
+  if (cur.length >= MAX_COUNTIES) {
+    toast(`You can pick at most ${MAX_COUNTIES} counties in one search. Remove one first, or run the rest as a second search.`, "err", 5000);
+    return;
+  }
+  setSel([...cur, fips]);
+}
+
+function removeCounty(fips) {
+  const prev = sel().slice();
+  setSel(prev.filter((x) => x !== fips));
+  toast(`Removed ${countyName(fips)}`, "ok", 8000, { label: "Undo", fn: () => setSel(prev) });
+}
+
+function clearCounties() {
+  const prev = sel().slice();
+  if (!prev.length) return;
+  setSel([]);
+  toast(`Cleared ${plural(prev.length, "county", "counties")}`, "ok", 8000, { label: "Undo", fn: () => setSel(prev) });
+}
+
+// ---- saved regions
+
+async function loadRegions() {
+  try {
+    const r = await api("GET", "/api/regions");
+    cui.regions = r.regions || [];
+    cui.regionsError = "";
+    for (const reg of cui.regions) for (const c of reg.counties || []) if (c.display) geo.names.set(c.fips, c.display);
+  } catch (e) {
+    cui.regionsError = e.message;
+  }
+  cui.regionsLoaded = true;
+  if (cui.built) refreshCounties();
+}
+
+function renderRegions() {
+  const box = cui.regionList;
+  box.replaceChildren();
+  if (cui.regionsError) {
+    box.append(h("span", { class: "dim" }, `Couldn't load your regions: ${cui.regionsError} `),
+      h("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: loadRegions }, "Try again"));
+    return;
+  }
+  if (!cui.regions.length) {
+    box.append(h("span", { class: "dim" }, "None yet. Select some counties and save them as a region to reuse them."));
+    return;
+  }
+  for (const r of cui.regions) {
+    const on = !!cui.loaded && cui.loaded.id === r.id;
+    box.append(h("span", { class: "rgroup" },
+      h("button", {
+        type: "button", class: "fchip", "aria-pressed": on ? "true" : "false",
+        title: `Load “${r.name}”: ${(r.counties || []).map((c) => c.display).join("; ")}`,
+        onclick: () => loadRegion(r),
+      }, icon("map"), r.name, h("span", { class: "n" }, String((r.counties || []).length))),
+      h("button", {
+        type: "button", class: "fchip-x", title: `Delete “${r.name}” (you can undo)`,
+        "aria-label": `Delete region ${r.name}`, onclick: () => deleteRegion(r),
+      }, icon("x"))));
+  }
+}
+
+function loadRegion(r) {
+  const prevSel = sel().slice(), prevLoaded = cui.loaded;
+  const fips = (r.counties || []).map((c) => c.fips);
+  for (const c of r.counties || []) if (c.display) geo.names.set(c.fips, c.display);
+  cui.loaded = { id: r.id, name: r.name, fips: fips.slice() };
+  setSel(fips);
+  if (geo.ready && fips.length) showState(fips[0].slice(0, 2));
+  if (prevSel.length && !sameSet(prevSel, fips)) {
+    toast(`Loaded “${r.name}” (${plural(fips.length, "county", "counties")})`, "ok", 8000, {
+      label: "Undo", fn: () => { cui.loaded = prevLoaded; setSel(prevSel); },
+    });
+  }
+}
+
+function openSaveForm() {
+  if (!sel().length) return;
+  cui.saveForm.hidden = false;
+  cui.nameInput.value = "";
+  cui.nameInput.focus();
+}
+function closeSaveForm() { if (cui.built) cui.saveForm.hidden = true; }
+
+async function doSaveRegion() {
+  const name = cui.nameInput.value.trim();
+  if (!name) { toast("Give the region a name first.", "err"); cui.nameInput.focus(); return; }
+  const fips = sel().slice();
+  try {
+    const r = (await api("POST", "/api/regions", { name, counties: fips })).region;
+    cui.loaded = { id: r.id, name: r.name, fips };
+    closeSaveForm();
+    toast(`Saved region “${r.name}”`, "ok");
+    await loadRegions();
+  } catch (e) {
+    toast(e.message, "err", 6000);
+    cui.nameInput.focus();
+  }
+}
+
+async function updateRegion() {
+  const l = cui.loaded;
+  if (!l) return;
+  const fips = sel().slice();
+  const before = l.fips.slice();
+  try {
+    await api("PUT", `/api/regions/${l.id}`, { counties: fips });
+    l.fips = fips;
+    toast(`Updated “${l.name}”`, "ok", 8000, {
+      label: "Undo", fn: async () => {
+        try { await api("PUT", `/api/regions/${l.id}`, { counties: before }); l.fips = before; await loadRegions(); }
+        catch (e) { toast(e.message, "err"); }
+      },
+    });
+    await loadRegions();
+  } catch (e) {
+    toast(e.message, "err", 6000);
+  }
+}
+
+async function deleteRegion(r) {
+  try {
+    await api("DELETE", `/api/regions/${r.id}`);
+  } catch (e) { toast(e.message, "err", 6000); return; }
+  const wasLoaded = !!cui.loaded && cui.loaded.id === r.id;
+  if (wasLoaded) cui.loaded = null;
+  await loadRegions();
+  toast(`Deleted region “${r.name}”`, "ok", 9000, {
+    label: "Undo", fn: async () => {
+      try {
+        const fips = (r.counties || []).map((c) => c.fips);
+        const made = (await api("POST", "/api/regions", { name: r.name, counties: fips })).region;
+        if (wasLoaded && sameSet(sel(), fips)) cui.loaded = { id: made.id, name: made.name, fips };
+        await loadRegions();
+        toast(`Brought back “${r.name}”`, "ok");
+      } catch (e) { toast(e.message, "err", 6000); }
+    },
+  });
+}
 
 // ================================================================= RESULTS
 
@@ -815,7 +1742,10 @@ function setFilter(changes, { resetPage = true } = {}) {
 /** Hide City / Type when they'd show the same value on every row. */
 function visibleColumns() {
   const fc = results.facets || {};
-  const one = (k) => !!rget(k) || Object.keys(fc[k === "city" ? "cities" : "niches"] || {}).length === 1;
+  // One chosen type (or one city) is the same on every row, so the column goes.
+  // Several chosen types still differ row to row, so the Type column stays.
+  const one = (k) => (k === "niche" ? rget(k) && !rget(k).includes(",") : !!rget(k))
+    || Object.keys(fc[k === "city" ? "cities" : "niches"] || {}).length === 1;
   return COLUMNS.filter((c) => !(c.key === "city" && one("city")) && !(c.key === "niche" && one("niche")));
 }
 
@@ -842,7 +1772,6 @@ function renderHead() {
 function initResults() {
   const debouncedQ = debounce((v) => setFilter({ q: v.trim() }), 250);
   $("#r-q").addEventListener("input", (e) => debouncedQ(e.target.value));
-  $("#r-niche").addEventListener("change", (e) => setFilter({ niche: e.target.value }));
   $("#r-city").addEventListener("change", (e) => setFilter({ city: e.target.value }));
   $("#r-source").addEventListener("change", (e) => setFilter({ source: e.target.value }));
   $("#r-phone").addEventListener("change", (e) => setFilter({ has_phone: e.target.checked }));
@@ -969,7 +1898,7 @@ function fillSelect(sel, allLabel, entries, value, labelFn) {
 
 function renderFacetControls() {
   const fc = results.facets || {};
-  fillSelect($("#r-niche"), "All business types", fc.niches, rget("niche"), nicheName);
+  renderTypeChips();
   fillSelect($("#r-city"), "All cities", fc.cities, rget("city"));
   const src = $("#r-source");
   src.value = rget("source");
@@ -977,6 +1906,34 @@ function renderFacetControls() {
   $("#r-phone").checked = rget("has_phone") === "1";
   $("#pg-size").value = rget("per_page", "50");
   renderStatusChips();
+}
+
+/** Business types as toggle chips (several at once). Empty = all types. */
+function renderTypeChips() {
+  const counts = (results.facets && results.facets.niches) || {};
+  const selected = rget("niche").split(",").filter(Boolean);
+  const keys = Object.keys(counts);
+  for (const k of selected.slice().reverse()) if (!keys.includes(k)) keys.unshift(k);
+  const box = $("#type-chips");
+  box.hidden = keys.length < 2 && !selected.length;
+  const nodes = [h("span", { class: "lbl" }, "Type"),
+    h("button", {
+      type: "button", class: "fchip", "aria-pressed": selected.length ? "false" : "true",
+      title: "Show every business type", onclick: () => setFilter({ niche: "" }),
+    }, "All types")];
+  for (const k of keys) {
+    const on = selected.includes(k);
+    nodes.push(h("button", {
+      type: "button", class: "fchip", "aria-pressed": on ? "true" : "false",
+      title: on ? "Click to stop filtering by this type" : "Click to add this type",
+      onclick: () => {
+        const next = new Set(selected);
+        on ? next.delete(k) : next.add(k);
+        setFilter({ niche: keys.filter((x) => next.has(x)).join(",") });
+      },
+    }, nicheName(k), h("span", { class: "n" }, fmtInt(counts[k] || 0))));
+  }
+  box.replaceChildren(...nodes);
 }
 
 let chipSeq = 0;
@@ -1009,7 +1966,7 @@ async function renderStatusChips() {
   if (runId) {
     let label = `Search #${runId}`;
     const run = results.runCache[runId] || await api("GET", `/api/runs/${runId}`).catch(() => null);
-    if (run) { results.runCache[runId] = run; label = run.query || `${nicheName(run.niche)} in ${run.city}`; }
+    if (run) { results.runCache[runId] = run; label = runTitle(run); }
     if (my !== chipSeq) return;      // a newer render took over while we waited
     nodes.push(h("button", {
       type: "button", class: "fchip from-run", title: "Showing leads from one search. Click to show all.",
@@ -1330,7 +2287,7 @@ pages.history = {
       return;
     }
     for (const r of runs) {
-      const title = r.query || `${nicheName(r.niche)} in ${r.city}`;
+      const title = runTitle(r);
       const num = (v, k, hl) => h("div", { class: `num${hl ? " hl" : ""}` }, h("div", { class: "v" }, fmtInt(v ?? 0)), h("div", { class: "k" }, k));
       const link = h("a", {
         class: "run", href: r.status === "done" ? `#/results?${runFilters(r)}` : `#/results?run_id=${r.id}`,
@@ -1338,7 +2295,7 @@ pages.history = {
         h("div", { class: "q" }, h("span", { class: "txt" }, title), statusBadge(r.status === "done" ? "done" : r.status)),
         h("div", { class: "meta" },
           h("span", null, timeAgo(r.started_at)),
-          h("span", null, `${nicheName(r.niche)} · ${r.city || ""}`),
+          h("span", null, `${nicheListLabel(runNiches(r))} · ${r.city || ""}`),
           h("span", null, SOURCE_LABEL[r.source] || r.source || ""),
           h("span", null, WEBSITE_LABEL[r.website] || ""),
           r.started_at && r.finished_at ? h("span", null, duration(r.started_at, r.finished_at)) : null,
@@ -1356,7 +2313,15 @@ pages.history = {
 /** Fill the search box from an old run and start it. */
 async function runAgain(r) {
   if (search.runId) { toast("A search is already running. It'll finish in a moment.", "info"); return; }
-  const text = r.query || `${nicheName(r.niche)} in ${r.city || ""}`;
+  // The list rows may not carry the summary (counties, region), so ask for the full run.
+  let full = r;
+  if (!(r.summary && (r.summary.counties || r.summary.niches))) {
+    try { full = await api("GET", `/api/runs/${r.id}`); } catch (e) { full = r; }
+  }
+  const sum = full.summary || {};
+  const niches = runNiches(full);
+  const counties = Array.isArray(sum.counties) ? sum.counties.map(String) : [];
+  const text = r.query || runLabel(full);
   go("search");
   onRoute();
   $("#q").value = text;
@@ -1366,7 +2331,22 @@ async function runAgain(r) {
   const p = search.parsed;
   if (!p) return;
   // The old run's own settings beat whatever the text parses to.
-  if (r.niche && app.nicheLabel[r.niche]) { p.niche = r.niche; p.niche_known = true; p.suggestions = []; }
+  const known = niches.filter((k) => app.nicheLabel[k]);
+  if (known.length) { p.niches = known; p.niche = known[0]; p.niche_known = true; p.suggestions = []; }
+  if (counties.length) {
+    p.counties = counties;
+    p.area_mode = "counties";
+    cui.loaded = null;
+    if (sum.region_name) {
+      try {
+        await loadRegions();
+        const reg = cui.regions.find((x) => x.name === sum.region_name);
+        if (reg && sameSet(reg.counties.map((c) => c.fips), counties)) cui.loaded = { id: reg.id, name: reg.name, fips: counties.slice() };
+      } catch (e) { /* the counties alone are enough */ }
+    }
+  } else if (p.area_mode === "counties") {
+    p.area_mode = "city";
+  }
   if (r.website) p.website = r.website;
   if (r.source) p.source = r.source;
   p.require_phone = !!r.require_phone;
@@ -1421,6 +2401,18 @@ document.addEventListener("keydown", (e) => {
     focusSearch();
     return;
   }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "z"
+      && !isTyping(document.activeElement) && lastUndo && Date.now() - lastUndo.at < 12000) {
+    e.preventDefault();
+    lastUndo.run();
+    return;
+  }
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.defaultPrevented && currentRoute === "search"
+      && !$("#drawer").classList.contains("open")) {
+    e.preventDefault();
+    startSearch();
+    return;
+  }
   if (e.key === "Escape") {
     if (closeMenu()) { $("#export-btn").focus(); return; }
     if (closeDrawer()) return;
@@ -1436,7 +2428,12 @@ async function resumeRunning() {
     const r = runs[0];
     if (r && r.status === "running") {
       if (r.query) $("#q").value = r.query;
-      beginTracking(r.id, `Searching ${r.city || ""} for ${nicheNoun(r.niche)}…`);
+      const keys = runNiches(r);
+      const counties = Array.isArray(r.counties) ? r.counties : ((r.summary && r.summary.counties) || []);
+      beginTracking(r.id, {
+        title: `Searching ${r.city || ""} for ${keys.length > 1 ? plural(keys.length, "business type") : nicheNoun(keys[0])}…`,
+        niches: keys, counties: counties.map(String),
+      });
     }
   } catch (e) { /* server will say so on next call */ }
 }
