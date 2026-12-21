@@ -340,6 +340,8 @@
             <div class="combo"><kbd>Ctrl</kbd><kbd>Z</kbd></div><div>Undo the last removal (counties, regions)</div>
             <div class="combo"><kbd>Esc</kbd></div><div>Close the lead panel or a menu, or leave the search box</div>
             <div class="combo"><kbd>F</kbd></div><div>Star or unstar the focused lead (in the list, or in its panel)</div>
+            <div class="combo"><kbd>J</kbd><kbd>K</kbd></div><div>Next or previous lead, keeping the lead panel open (not while typing)</div>
+            <div class="combo"><kbd>←</kbd><kbd>→</kbd></div><div>Move between status steps, then <kbd>Enter</kbd> or <kbd>Space</kbd> to set one (lead panel)</div>
             <div class="combo"><kbd>Ctrl</kbd><kbd>Enter</kbd></div><div>Add the note, or save the note you're editing (lead panel)</div>
             <div class="combo"><kbd>[</kbd><kbd>]</kbd></div><div>Move the focused Pipeline card one stage left or right (also <kbd>Alt</kbd> + <kbd>←</kbd>/<kbd>→</kbd>)</div>
             <div class="combo"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>L</kbd></div><div>Open this app (desktop shortcut)</div>
@@ -347,7 +349,7 @@
         </div>
         <div class="card">
           <h2>About "unverified" leads</h2>
-          <p>OpenStreetMap is volunteer-made. A shop with no website listed there may still have one. Before you contact a lead from OpenStreetMap, open it and click <b>Google Maps</b> to check.</p>
+          <p>OpenStreetMap is volunteer-made. A shop with no website listed there may still have one. Before you contact a lead from OpenStreetMap, open it and click <b>Check for a website</b> (or <b>Google Maps</b>) to check.</p>
           <p>Google leads are more reliable, because Google returns the website it knows about.</p>
         </div>
         <div class="card">
@@ -370,9 +372,13 @@
   <div class="drawer-head">
     <div style="min-width:0">
       <h2 id="drawer-title"></h2>
+      <div class="sub" id="drawer-sub"></div>
       <div class="meta" id="drawer-meta"></div>
     </div>
     <div class="head-actions">
+      <span class="pos" id="drawer-pos" aria-live="polite" hidden></span>
+      <button class="btn btn-ghost btn-icon" type="button" id="drawer-prev" aria-label="Previous lead"></button>
+      <button class="btn btn-ghost btn-icon" type="button" id="drawer-next" aria-label="Next lead"></button>
       <button class="btn btn-ghost btn-icon star-btn" type="button" id="drawer-star"></button>
       <button class="btn btn-ghost btn-icon" type="button" id="drawer-close" aria-label="Close">
         <svg class="i" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
